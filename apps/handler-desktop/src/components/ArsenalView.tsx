@@ -115,7 +115,7 @@ export const ArsenalView: React.FC<ArsenalViewProps> = ({
   securityTools,
   missingSkills,
   weaponsScripts,
-  mcpServers,
+  mcpServers: _mcpServers,
   externalAgents,
   providers,
   routingGroups,
@@ -578,7 +578,7 @@ export const ArsenalView: React.FC<ArsenalViewProps> = ({
     },
     {
       id: "mcp",
-      label: `MCP 总线 (${mcpServers.length + 3})`,
+      label: "MCP 总线",
       icon: <Plug className="w-3.5 h-3.5" />,
     },
     {
@@ -779,6 +779,58 @@ export const ArsenalView: React.FC<ArsenalViewProps> = ({
                                 </span>
                               )}
                             </div>
+                            {/* H-02: Four-dimension external agent capability matrix */}
+                            {agent.capability_matrix && (
+                              <div className="flex flex-wrap items-center gap-1 pt-1">
+                                <span className="px-1.5 py-0 rounded-full bg-emerald-500/12 border border-emerald-500/30 text-emerald-300 text-[9.5px] font-mono">
+                                  已安装{agent.capability_matrix.cli_version ? ` ${agent.capability_matrix.cli_version}` : ""}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0 rounded-full border text-[9.5px] font-mono ${
+                                    agent.capability_matrix.routed
+                                      ? "bg-sky-500/12 border-sky-500/30 text-sky-300"
+                                      : "bg-zinc-500/10 border-zinc-500/30 text-zinc-400"
+                                  }`}
+                                >
+                                  {agent.capability_matrix.routed ? "已配置路由" : "未配置路由"}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0 rounded-full border text-[9.5px] font-mono ${
+                                    agent.capability_matrix.authenticated === "verified"
+                                      ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-300"
+                                      : agent.capability_matrix.authenticated === "auth_required"
+                                        ? "bg-amber-500/15 border-amber-500/35 text-amber-300"
+                                        : "bg-zinc-500/10 border-zinc-500/30 text-zinc-400"
+                                  }`}
+                                >
+                                  {agent.capability_matrix.authenticated === "verified"
+                                    ? "已认证"
+                                    : agent.capability_matrix.authenticated === "auth_required"
+                                      ? "需认证"
+                                      : "认证未知"}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0 rounded-full border text-[9.5px] font-mono ${
+                                    agent.capability_matrix.verified === "verified"
+                                      ? "bg-emerald-500/12 border-emerald-500/30 text-emerald-300"
+                                      : agent.capability_matrix.session_profile === "ephemeral"
+                                        ? "bg-amber-500/12 border-amber-500/30 text-amber-300"
+                                        : "bg-zinc-500/10 border-zinc-500/30 text-zinc-400"
+                                  }`}
+                                  title={
+                                    agent.capability_matrix.verified_for_version
+                                      ? `验证版本: ${agent.capability_matrix.verified_for_version}`
+                                      : undefined
+                                  }
+                                >
+                                  {agent.capability_matrix.session_profile === "ephemeral"
+                                    ? "临时会话·不支持历史恢复"
+                                    : agent.capability_matrix.verified === "verified"
+                                      ? "功能已验证"
+                                      : "功能状态未知"}
+                                </span>
+                              </div>
+                            )}
                           </div>
                         </div>
 

@@ -1369,7 +1369,7 @@ export function App() {
   if (!bootstrap) {
     return (
       <div className="h-screen w-screen flex items-center justify-center bg-[#212121] text-zinc-300 text-xs font-mono">
-        正在初始化 Handler v0.6.3 工作台与 6520 本地路由网关...
+        正在初始化 Handler v0.6.4 工作台与 6520 本地路由网关...
       </div>
     );
   }
@@ -1861,17 +1861,23 @@ export function App() {
                 status:
                   t.status === "running"
                     ? "running"
-                    : t.status === "stopped"
-                      ? "aborted"
-                      : t.status === "failed"
-                        ? "error"
-                        : "completed",
+                    : t.status === "stopping"
+                      ? "stopping"
+                      : t.status === "unknown"
+                        ? "unknown"
+                        : t.status === "stopped"
+                          ? "aborted"
+                          : t.status === "failed"
+                            ? "error"
+                            : "completed",
                 createdAt: t.started_at
                   ? new Date(t.started_at * 1000).toISOString()
                   : undefined,
                 preview: t.output_preview || undefined,
                 logPath: t.log_path ?? null,
                 exitCode: t.exit_code ?? null,
+                lastConfirmedAt: t.last_confirmed_at ?? null,
+                terminationReason: t.termination_reason ?? null,
                 elapsedMs: t.elapsed_ms,
               }))}
               onRefreshBackgroundTasks={() => {
@@ -1891,7 +1897,7 @@ export function App() {
               onCancelBackgroundTask={(taskId) => {
                 void cancelBackgroundTask(taskId)
                   .then(() => {
-                    pushToast(`已停止后台任务 ${taskId}`);
+                    pushToast(`已请求停止后台任务 ${taskId}（等待进程退出回执）`);
                     if (selectedRunId) {
                       void listRunBackgroundTasks(selectedRunId)
                         .then(setRunBackgroundTasks)

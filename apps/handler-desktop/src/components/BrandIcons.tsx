@@ -521,3 +521,43 @@ export const SubagentGlyphIcon: React.FC<{
     </span>
   );
 };
+
+const MCP_ICON_RULES: Array<[string[], string]> = [
+  [["docker"], "/icons/mcp/docker.svg"],
+  [["kali"], "/icons/mcp/kali.svg"],
+  [["cyberchef"], "/icons/mcp/cyberchef.png"],
+  [["cve", "nvd"], "/icons/mcp/cve.png"],
+  [["kb", "知识"], "/icons/mcp/kb.svg"],
+  [["ida", "re-mcp", "hexrays"], "/icons/mcp/ida.png"],
+  [["rea"], "/icons/mcp/rea.png"],
+  [["yakit", "yaklang"], "/icons/mcp/yakit.png"],
+  [["playwright"], "/icons/mcp/playwright.svg"],
+  [["semgrep"], "/icons/mcp/semgrep.png"],
+  [["trivy", "aqua"], "/icons/mcp/trivy.png"],
+  [["aig", "zhuque", "tencent"], "/icons/mcp/aig.png"],
+  [["jadx", "apk"], "/icons/mcp/jadx.png"],
+  [["cloud", "k8s", "kubernetes", "aws"], "/icons/mcp/kubernetes.svg"],
+  [["osint", "nuclei", "shodan", "projectdiscovery"], "/icons/mcp/osint.png"],
+  [["fetch", "web-recon"], "/icons/mcp/fetch.svg"],
+  [["codex", "redteam"], "/icons/codex-color.svg"],
+  [["github"], "/icons/github.svg"],
+  [["memory", "sequential", "thinking", "filesystem"], "/icons/mcp/memory.svg"],
+];
+
+/**
+ * Authentic downloaded official brand logos for every Handler Built-in, Discover, and external MCP server.
+ */
+export const McpBrandIcon: React.FC<{ id: string; name?: string; size?: number; className?: string }> = ({
+  id,
+  name = "",
+  size = 24,
+  className = "",
+}) => {
+  const key = `${id} ${name}`.toLowerCase();
+  for (const [patterns, src] of MCP_ICON_RULES) {
+    if (patterns.some((p) => key.includes(p))) {
+      return <SmartBrandImg src={src} alt={name || id} size={size} className={className} />;
+    }
+  }
+  return <SmartBrandImg src="/icons/mcp/memory.svg" alt={name || id} size={size} className={className} />;
+};

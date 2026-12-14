@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Box,
@@ -65,11 +65,21 @@ export const ToolsStorePanel: React.FC<ToolsStorePanelProps> = ({
   const [toolKindFilter, setToolKindFilter] = useState<"all" | "ready" | "missing">("all");
   const [toolQuery, setToolQuery] = useState<string>("");
   const [packs, setPacks] = useState<KaliToolPackDto[]>([]);
-  const [activePackModal, setActivePackModal] = useState<KaliToolPackDto | null>(null);
+  const [activePackId, setActivePackId] = useState<string | null>(null);
+  const activePackIdRef = useRef<string | null>(null);
   const [checkedPackItems, setCheckedPackItems] = useState<Record<string, boolean>>({});
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [progressMap, setProgressMap] = useState<Record<string, ToolInstallProgressEvent>>({});
   const [packLogLines, setPackLogLines] = useState<string[]>([]);
+
+  const activePackModal = useMemo(
+    () => (activePackId ? packs.find((p) => p.id === activePackId) ?? null : null),
+    [packs, activePackId],
+  );
+
+  useEffect(() => {
+    activePackIdRef.current = activePackId;
+  }, [activePackId]);
 
   const reloadPacks = async () => {
     try {
@@ -88,8 +98,8 @@ export const ToolsStorePanel: React.FC<ToolsStorePanelProps> = ({
     let unlisten: (() => void) | null = null;
     void subscribeToolInstallProgress((ev) => {
       setProgressMap((prev) => ({ ...prev, [ev.target_id]: ev }));
-      if (activePackModal && ev.target_id === activePackModal.id && ev.line) {
-        setPackLogLines((prev) => [...prev.slice(-60), ev.line]);
+      if (activePackIdRef.current && ev.target_id === activePackIdRef.current && ev.line) {
+        setPackLogLines((prev) => [...prev.slice(-80), ev.line]);
       }
     }).then((fn) => {
       unlisten = fn;
@@ -97,7 +107,7 @@ export const ToolsStorePanel: React.FC<ToolsStorePanelProps> = ({
     return () => {
       if (unlisten) unlisten();
     };
-  }, [activePackModal]);
+  }, []);
 
   const wslAvailable = packs[0]?.wsl_available ?? true;
 
@@ -134,7 +144,7 @@ export const ToolsStorePanel: React.FC<ToolsStorePanelProps> = ({
   }, [toolsList, toolCatFilter, toolKindFilter, toolQuery]);
 
   const openPackDialog = (pack: KaliToolPackDto) => {
-    setActivePackModal(pack);
+    setActivePackId(pack.id);
     setPackLogLines([]);
     const nextChecked: Record<string, boolean> = {};
     for (const it of pack.items) {
@@ -522,7 +532,7 @@ export const ToolsStorePanel: React.FC<ToolsStorePanelProps> = ({
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            onClick={() => setActivePackModal(null)}
+            onClick={() => setActivePackId(null)}
             className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4"
           >
             <motion.div
@@ -549,7 +559,7 @@ export const ToolsStorePanel: React.FC<ToolsStorePanelProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActivePackModal(null)}
+                  onClick={() => setActivePackId(null)}
                   className="p-1.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)]"
                 >
                   <X className="w-4 h-4" />

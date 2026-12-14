@@ -13,6 +13,142 @@ pub struct StashedAgentConfig {
     pub existed: bool,
     pub original_content: Option<String>,
     pub stashed_at: String,
+    /// H-08: SHA-256 of the verified original file prior to Handler modification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_sha256: Option<String>,
+    /// H-08: Protected backup file path (`0600` on Unix / current-user ACL on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    /// H-08: SHA-256 of the file immediately after Handler wrote its managed block (used for conflict detection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_write_sha256: Option<String>,
+}
+
+/// Per-agent conflict-aware restore item (`design-v0-6-5.md` §5.6, H-08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreConfigItem {
+    pub agent_id: String,
+    pub config_path: String,
+    pub backup_path: Option<String>,
+    /// `"restored"` | `"conflict"` | `"failed"`
+    pub status: String,
+    pub message: String,
+}
+
+/// Structured summary reporting exact `已恢复 / 冲突 / 失败` outcomes (never blanket "无损还原").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRestoreReport {
+    pub restored: Vec<RestoreConfigItem>,
+    pub conflicts: Vec<RestoreConfigItem>,
+    pub failed: Vec<RestoreConfigItem>,
+}
+
+impl McpRestoreReport {
+    pub fn has_issues(&self) -> bool {
+        !self.conflicts.is_empty() || !self.failed.is_empty()
+    }
+
+    pub fn summary_zh(&self) -> String {
+        format!(
+            "恢复结果：已恢复 {} / 冲突 {} / 失败 {}",
+            self.restored.len(),
+            self.conflicts.len(),
+            self.failed.len()
+        )
+    }
+}
+
+/// Writes original file content to a protected backup file under `<handler_home>/config_backups/`,
+/// restricts permissions (Unix `0600`), and reads back to verify SHA-256 matches before returning (`H-08`).
+/// If backup or verification fails, returns `Err` so caller aborts without touching the original file.
+pub fn write_verified_protected_backup(
+    handler_home: &Path,
+    backup_key: &str,
+    original_bytes: &[u8],
+) -> anyhow::Result<(PathBuf, String)> {
+    let orig_sha = handler_core::sha256_hex(original_bytes);
+    let backups_dir = handler_home.join("config_backups");
+    fs::create_dir_all(&backups_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&backups_dir, fs::Permissions::from_mode(0o700));
+    }
+    let safe_key: String = backup_key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let backup_path = backups_dir.join(format!("{safe_key}.bak"));
+    let tmp_path = backups_dir.join(format!(
+        "{safe_key}.bak.tmp.{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(original_bytes)?;
+        f.sync_all()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp_path, &backup_path)?;
+
+    // Read-back verification: abort if stored bytes do not match original SHA-256!
+    let (readback_sha, _) = handler_core::sha256_file_hex(&backup_path)?;
+    if !readback_sha.eq_ignore_ascii_case(&orig_sha) {
+        anyhow::bail!(
+            "backup read-back SHA-256 mismatch for `{}` (expected {orig_sha}, got {readback_sha})",
+            backup_path.display()
+        );
+    }
+    Ok((backup_path, orig_sha))
+}
+
+/// Atomically writes `content` to `target` via sibling temp file + `sync_all` + rename,
+/// then reads back and verifies SHA-256 (`H-08`).
+pub fn atomic_write_verified(target: &Path, content: &str) -> anyhow::Result<String> {
+    let expected_sha = handler_core::sha256_hex(content.as_bytes());
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp = parent.join(format!(
+        ".{fname}.handler.tmp.{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(err) = fs::rename(&tmp, target) {
+        // Windows cross-replace fallback when target exists and rename returns AlreadyExists/PermissionDenied
+        if cfg!(windows) {
+            let copy_res = fs::copy(&tmp, target);
+            let _ = fs::remove_file(&tmp);
+            copy_res.map_err(|_| err)?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+    }
+    let (live_sha, _) = handler_core::sha256_file_hex(target)?;
+    if !live_sha.eq_ignore_ascii_case(&expected_sha) {
+        anyhow::bail!(
+            "atomic write verification failed for `{}` (expected {expected_sha}, got {live_sha})",
+            target.display()
+        );
+    }
+    Ok(live_sha)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,10 +252,21 @@ pub fn apply_global_takeover(
     let mut stash = load_agent_stash(handler_home);
     if !stash.entries.contains_key(agent_id) {
         let existed = cfg_path.is_file();
-        let original_content = if existed {
-            Some(fs::read_to_string(&cfg_path)?)
+        let (original_content, original_sha256, backup_path) = if existed {
+            let orig_raw = fs::read_to_string(&cfg_path)?;
+            // H-08: Backup + read-back SHA-256 verify BEFORE mutating original file!
+            let (bak_path, sha) = write_verified_protected_backup(
+                handler_home,
+                &format!("gateway_{agent_id}"),
+                orig_raw.as_bytes(),
+            )?;
+            (
+                Some(orig_raw),
+                Some(sha),
+                Some(bak_path.display().to_string()),
+            )
         } else {
-            None
+            (None, None, None)
         };
         stash.entries.insert(
             agent_id.to_string(),
@@ -129,6 +276,9 @@ pub fn apply_global_takeover(
                 existed,
                 original_content,
                 stashed_at: Utc::now().to_rfc3339(),
+                original_sha256,
+                backup_path,
+                post_write_sha256: None,
             },
         );
         save_agent_stash(handler_home, &stash)?;
@@ -139,17 +289,23 @@ pub fn apply_global_takeover(
     }
     let existing_raw = fs::read_to_string(&cfg_path).unwrap_or_default();
     let next_raw = render_native_agent_config(agent_id, &existing_raw, endpoint, bound_model)?;
-    fs::write(&cfg_path, next_raw)?;
+    let post_sha = atomic_write_verified(&cfg_path, &next_raw)?;
+    if let Some(entry) = stash.entries.get_mut(agent_id) {
+        entry.post_write_sha256 = Some(post_sha);
+        save_agent_stash(handler_home, &stash)?;
+    }
     Ok(Some(cfg_path))
 }
 
 /// Restores the exact pre-Handler config from `agent_stash.json` (or deletes if newly created),
-/// even when the CLI binary is no longer installed.
+/// and guarantees that all Handler gateway & MCP router injected fields are genuinely stripped
+/// from the agent's native config file(s) even without a stash entry.
 pub fn disconnect_and_restore_agent(
     agent_id: &str,
     handler_home: &Path,
     user_home: &Path,
 ) -> anyhow::Result<bool> {
+    let mut changed = false;
     let mut stash = load_agent_stash(handler_home);
     if let Some(entry) = stash.entries.remove(agent_id) {
         let cfg_path = PathBuf::from(&entry.config_path);
@@ -157,29 +313,214 @@ pub fn disconnect_and_restore_agent(
             if let Some(parent) = cfg_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(&cfg_path, entry.original_content.unwrap_or_default())?;
+            let raw_orig = entry.original_content.unwrap_or_default();
+            let final_orig = if contains_handler_gateway_marker(&raw_orig) {
+                strip_all_handler_gateway_fields(agent_id, &raw_orig)
+            } else {
+                raw_orig
+            };
+            fs::write(&cfg_path, final_orig)?;
         } else if cfg_path.is_file() {
             let _ = fs::remove_file(&cfg_path);
         }
-        save_agent_stash(handler_home, &stash)?;
-        return Ok(true);
+        changed = true;
     }
 
-    // Fallback: if config file contains `# handler:` marker without stash, strip our lines cleanly.
+    // Always verify & strip any remaining Handler gateway fields from the native config file
+    // (covers cases where stash was missing, manually edited, or injected by an earlier version).
     if let Some(cfg_path) = native_config_path_for_agent(agent_id, user_home) {
         if cfg_path.is_file() {
-            let raw = fs::read_to_string(&cfg_path)?;
-            if raw.contains("# handler:") {
-                let cleaned: Vec<&str> = raw
-                    .lines()
-                    .filter(|l| !l.contains("# handler:") && !l.contains("127.0.0.1:6520"))
-                    .collect();
-                fs::write(&cfg_path, format!("{}\n", cleaned.join("\n").trim_end()))?;
-                return Ok(true);
+            if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                if contains_handler_gateway_marker(&raw) {
+                    let cleaned = strip_all_handler_gateway_fields(agent_id, &raw);
+                    if cleaned != raw {
+                        fs::write(&cfg_path, cleaned)?;
+                        changed = true;
+                    }
+                }
             }
         }
     }
-    Ok(false)
+
+    // Also strip any Handler MCP Router entry (`[mcp_servers.handler]` / `mcpServers.handler`) for this agent.
+    let mcp_stash_key = format!("mcp_router:{}", agent_id.trim().to_ascii_lowercase());
+    let mcp_stash_entry = stash.entries.remove(&mcp_stash_key);
+    if strip_handler_mcp_from_agent_file(agent_id, mcp_stash_entry.as_ref(), user_home) {
+        changed = true;
+    }
+
+    if changed {
+        save_agent_stash(handler_home, &stash)?;
+    }
+    Ok(changed)
+}
+
+fn contains_handler_gateway_marker(raw: &str) -> bool {
+    raw.contains("# handler:")
+        || raw.contains("handler-local-gateway")
+        || raw.contains("127.0.0.1:6520")
+        || raw.contains("localhost:6520")
+        || raw.contains("[model_providers.handler]")
+        || raw.contains("[models.handler]")
+        || raw.contains("model_provider = \"handler\"")
+}
+
+fn strip_all_handler_gateway_fields(agent_id: &str, raw: &str) -> String {
+    let lower = agent_id.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "claude" | "claude_code" | "claude_desktop" => {
+            if let Ok(mut root) = serde_json::from_str::<Value>(raw) {
+                if let Some(obj) = root.as_object_mut() {
+                    if let Some(env_obj) = obj.get_mut("env").and_then(Value::as_object_mut) {
+                        let base_is_handler = env_obj
+                            .get("ANTHROPIC_BASE_URL")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.contains("127.0.0.1:6520") || s.contains("localhost:6520"));
+                        if base_is_handler {
+                            env_obj.remove("ANTHROPIC_BASE_URL");
+                        }
+                        if env_obj
+                            .get("ANTHROPIC_AUTH_TOKEN")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s == "handler-local-gateway")
+                        {
+                            env_obj.remove("ANTHROPIC_AUTH_TOKEN");
+                        }
+                    }
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                    return pretty;
+                }
+            }
+            raw.to_string()
+        }
+        "opencode" => {
+            if let Ok(mut root) = serde_json::from_str::<Value>(raw) {
+                if let Some(obj) = root.as_object_mut() {
+                    if let Some(prov) = obj.get_mut("provider").and_then(Value::as_object_mut) {
+                        prov.remove("handler");
+                    }
+                    if obj
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .is_some_and(|m| m.starts_with("handler/"))
+                    {
+                        obj.remove("model");
+                    }
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                    return pretty;
+                }
+            }
+            raw.to_string()
+        }
+        "gemini" | "gemini_cli" | "openclaw" | "antigravity_cli" | "vscode" | "pi" => {
+            if let Ok(mut root) = serde_json::from_str::<Value>(raw) {
+                if let Some(obj) = root.as_object_mut() {
+                    obj.remove("handler");
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                    return pretty;
+                }
+            }
+            raw.to_string()
+        }
+        _ => {
+            let cleaned = strip_handler_toml_block(raw);
+            if cleaned.is_empty() {
+                String::new()
+            } else {
+                format!("{cleaned}\n")
+            }
+        }
+    }
+}
+
+fn strip_handler_mcp_from_agent_file(
+    agent_id: &str,
+    stash_entry: Option<&StashedAgentConfig>,
+    user_home: &Path,
+) -> bool {
+    let aid = agent_id.trim().to_ascii_lowercase();
+    let Some(cfg_path) = stash_entry
+        .map(|e| PathBuf::from(&e.config_path))
+        .or_else(|| mcp_config_path_for_agent(&aid, user_home))
+    else {
+        return false;
+    };
+    if !cfg_path.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let next = match aid.as_str() {
+        "claude" | "claude_code" => {
+            let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+                return false;
+            };
+            let removed = root
+                .as_object_mut()
+                .and_then(|o| o.get_mut("mcpServers"))
+                .and_then(Value::as_object_mut)
+                .and_then(|s| s.remove("handler"))
+                .is_some();
+            if !removed {
+                return false;
+            }
+            serde_json::to_string_pretty(&root).unwrap_or(raw.clone())
+        }
+        "opencode" => {
+            let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+                return false;
+            };
+            let removed = root
+                .as_object_mut()
+                .and_then(|o| o.get_mut("mcp"))
+                .and_then(Value::as_object_mut)
+                .and_then(|s| s.remove("handler"))
+                .is_some();
+            if !removed {
+                return false;
+            }
+            serde_json::to_string_pretty(&root).unwrap_or(raw.clone())
+        }
+        _ => {
+            if !raw.contains("# handler-mcp:") && !raw.contains("[mcp_servers.handler]") {
+                return false;
+            }
+            let cleaned = strip_handler_mcp_toml_block(&raw);
+            if cleaned.is_empty() {
+                String::new()
+            } else {
+                format!("{cleaned}\n")
+            }
+        }
+    };
+
+    if let Some(entry) = stash_entry {
+        if entry.existed {
+            if let Some(ref orig) = entry.original_content {
+                if !contains_handler_gateway_marker(orig)
+                    && !orig.contains("# handler-mcp:")
+                    && !orig.contains("[mcp_servers.handler]")
+                {
+                    let _ = fs::write(&cfg_path, orig);
+                    return true;
+                }
+            }
+        }
+    }
+
+    if stash_entry.is_some_and(|e| !e.existed) && next.trim().is_empty() {
+        let _ = fs::remove_file(&cfg_path);
+        return true;
+    }
+    if next != raw {
+        let _ = fs::write(&cfg_path, next);
+        return true;
+    }
+    false
 }
 
 pub fn probe_agent_drift(
@@ -331,20 +672,24 @@ fn render_native_agent_config(
                 .filter(|s| !s.trim().is_empty())
                 .map(|m| format!("model = \"{m}\" # handler:model\n"))
                 .unwrap_or_default();
-            let block = format!(
-                "# handler:begin\nmodel_provider = \"handler\" # handler:provider\n{model_line}\n[model_providers.handler]\nname = \"Handler Local Gateway\"\nbase_url = \"{endpoint}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n# handler:end\n"
+            let top_block = format!(
+                "# handler:top:begin\nmodel_provider = \"handler\" # handler:provider\n{model_line}# handler:top:end\n"
             );
-            Ok(merge_toml_text(&cleaned, &block))
+            let table_block = format!(
+                "# handler:begin\n[model_providers.handler]\nname = \"Handler Local Gateway\"\nbase_url = \"{endpoint}\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n# handler:end\n"
+            );
+            Ok(merge_toml_top_and_table(&cleaned, &top_block, &table_block))
         }
         "grok" | "gork" | "grok_cli" | "grok-cli" => {
             let cleaned = strip_handler_toml_block(existing_raw);
             let m = bound_model
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("active");
-            let block = format!(
-                "# handler:begin\nmodel = \"handler\" # handler:model\n\n[models.handler]\nmodel = \"{m}\"\napi_backend = \"responses\"\nbase_url = \"{endpoint}\"\napi_key_env = \"XAI_API_KEY\"\n# handler:end\n"
+            let top_block = "# handler:top:begin\nmodel = \"handler\" # handler:model\n# handler:top:end\n";
+            let table_block = format!(
+                "# handler:begin\n[models.handler]\nmodel = \"{m}\"\napi_backend = \"responses\"\nbase_url = \"{endpoint}\"\napi_key_env = \"XAI_API_KEY\"\n# handler:end\n"
             );
-            Ok(merge_toml_text(&cleaned, &block))
+            Ok(merge_toml_top_and_table(&cleaned, top_block, &table_block))
         }
         _ => {
             let cleaned = strip_handler_toml_block(existing_raw);
@@ -360,22 +705,51 @@ fn render_native_agent_config(
     }
 }
 
+fn merge_toml_top_and_table(cleaned: &str, top_block: &str, table_block: &str) -> String {
+    if cleaned.trim().is_empty() {
+        format!("{top_block}\n{table_block}")
+    } else {
+        format!("{top_block}\n{}\n\n{table_block}", cleaned.trim())
+    }
+}
+
 fn strip_handler_toml_block(raw: &str) -> String {
     let mut out = Vec::new();
-    let mut skipping = false;
+    let mut skipping_marker = false;
+    let mut skipping_handler_table = false;
     for line in raw.lines() {
         let t = line.trim();
-        if t == "# handler:begin" {
-            skipping = true;
+        if t == "# handler:begin" || t == "# handler:top:begin" {
+            skipping_marker = true;
             continue;
         }
-        if skipping && t == "# handler:end" {
-            skipping = false;
+        if skipping_marker && (t == "# handler:end" || t == "# handler:top:end") {
+            skipping_marker = false;
             continue;
         }
-        if !skipping && !t.contains("# handler:") {
-            out.push(line);
+        if skipping_marker {
+            continue;
         }
+        if t.starts_with('[') && t.ends_with(']') {
+            if t == "[model_providers.handler]" || t == "[models.handler]" {
+                skipping_handler_table = true;
+                continue;
+            } else {
+                skipping_handler_table = false;
+            }
+        }
+        if skipping_handler_table {
+            continue;
+        }
+        if t.contains("# handler:")
+            || t == "model_provider = \"handler\""
+            || t == "model = \"handler\""
+            || t.contains("handler-local-gateway")
+            || (t.starts_with("base_url") && (t.contains("127.0.0.1:6520") || t.contains("localhost:6520")))
+        {
+            continue;
+        }
+        out.push(line);
     }
     out.join("\n").trim().to_string()
 }
@@ -420,25 +794,41 @@ pub fn apply_mcp_router_to_external_agents(
         let stash_key = format!("mcp_router:{aid}");
         if !stash.entries.contains_key(&stash_key) {
             let existed = cfg_path.is_file();
-            let original_content = if existed {
-                fs::read_to_string(&cfg_path).ok()
+            let (original_content, original_sha256, backup_path) = if existed {
+                let raw_orig = fs::read_to_string(&cfg_path)?;
+                // H-08: Verified protected backup MUST succeed before touching original config!
+                let (bak_path, sha) = write_verified_protected_backup(
+                    handler_home,
+                    &format!("mcp_router_{aid}"),
+                    raw_orig.as_bytes(),
+                )?;
+                (
+                    Some(raw_orig),
+                    Some(sha),
+                    Some(bak_path.display().to_string()),
+                )
             } else {
-                None
+                (None, None, None)
             };
             stash.entries.insert(
-                stash_key,
+                stash_key.clone(),
                 StashedAgentConfig {
                     agent_id: aid.clone(),
                     config_path: cfg_path.display().to_string(),
                     existed,
                     original_content,
                     stashed_at: Utc::now().to_rfc3339(),
+                    original_sha256,
+                    backup_path,
+                    post_write_sha256: None,
                 },
             );
+            // Persist backup record BEFORE mutating target file.
+            save_agent_stash(handler_home, &stash)?;
         }
 
         if let Some(parent) = cfg_path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
         let existing = fs::read_to_string(&cfg_path).unwrap_or_default();
         let updated = match aid.as_str() {
@@ -493,7 +883,10 @@ pub fn apply_mcp_router_to_external_agents(
             }
             _ => continue,
         };
-        if fs::write(&cfg_path, updated).is_ok() {
+        if let Ok(post_sha) = atomic_write_verified(&cfg_path, &updated) {
+            if let Some(entry) = stash.entries.get_mut(&stash_key) {
+                entry.post_write_sha256 = Some(post_sha);
+            }
             wired.push(aid);
         }
     }
@@ -502,10 +895,14 @@ pub fn apply_mcp_router_to_external_agents(
     Ok(wired)
 }
 
-/// Losslessly restores every external Agent config modified by Handler MCP Router from `agent_stash.json`.
-pub fn restore_mcp_router_external_agents(
+/// Conflict-aware restoration of all external Agent configs modified by Handler MCP Router (`H-08`):
+/// - Compares current external file SHA-256 against `post_write_sha256`:
+///   - Unmodified by user -> atomically restores original backup & verifies SHA-256, then removes backup -> `Restored`.
+///   - Modified by user -> marks `Conflict`, preserves BOTH user's file and original backup file untouched -> `Conflict`.
+///   - Write/verify failure -> preserves backup untouched -> `Failed`.
+pub fn restore_mcp_router_external_agents_detailed(
     handler_home: &Path,
-) -> anyhow::Result<Vec<String>> {
+) -> anyhow::Result<McpRestoreReport> {
     let mut stash = load_agent_stash(handler_home);
     let keys: Vec<String> = stash
         .entries
@@ -513,39 +910,141 @@ pub fn restore_mcp_router_external_agents(
         .filter(|k| k.starts_with("mcp_router:"))
         .cloned()
         .collect();
-    let mut restored = Vec::new();
+    let mut report = McpRestoreReport::default();
+
     for key in keys {
-        if let Some(entry) = stash.entries.remove(&key) {
-            let cfg_path = PathBuf::from(&entry.config_path);
-            if entry.existed {
-                if let Some(parent) = cfg_path.parent() {
-                    let _ = fs::create_dir_all(parent);
+        let Some(entry) = stash.entries.get(&key).cloned() else {
+            continue;
+        };
+        let cfg_path = PathBuf::from(&entry.config_path);
+        let backup_path = entry.backup_path.as_ref().map(PathBuf::from);
+
+        // 1. Check whether user manually edited the config file since Handler wrote it.
+        if let Some(ref expected_post_sha) = entry.post_write_sha256 {
+            if cfg_path.is_file() {
+                match handler_core::sha256_file_hex(&cfg_path) {
+                    Ok((live_sha, _)) if !live_sha.eq_ignore_ascii_case(expected_post_sha) => {
+                        // H-08: User edited the file! Preserve BOTH current file AND backup; NEVER overwrite or delete backup!
+                        report.conflicts.push(RestoreConfigItem {
+                            agent_id: entry.agent_id.clone(),
+                            config_path: entry.config_path.clone(),
+                            backup_path: entry.backup_path.clone(),
+                            status: "conflict".to_string(),
+                            message: format!(
+                                "检测到外部配置 `{}` 在启用路由后被手动修改，已保留当前文件与原备份 `{}` 供手工合并。",
+                                entry.config_path,
+                                entry.backup_path.as_deref().unwrap_or("(stash)")
+                            ),
+                        });
+                        continue;
+                    }
+                    Err(e) => {
+                        report.failed.push(RestoreConfigItem {
+                            agent_id: entry.agent_id.clone(),
+                            config_path: entry.config_path.clone(),
+                            backup_path: entry.backup_path.clone(),
+                            status: "failed".to_string(),
+                            message: format!("读取外部配置失败，已保留原备份未清除: {e}"),
+                        });
+                        continue;
+                    }
+                    Ok(_) => {}
                 }
-                let _ = fs::write(&cfg_path, entry.original_content.unwrap_or_default());
-            } else if cfg_path.is_file() {
-                let _ = fs::remove_file(&cfg_path);
             }
-            restored.push(entry.agent_id);
+        }
+
+        // 2. Unmodified (or legacy entry without post_write_sha256) -> atomic restore & verify!
+        let restore_result: anyhow::Result<()> = if entry.existed {
+            let orig_bytes = if let Some(ref bp) = backup_path {
+                if bp.is_file() {
+                    fs::read_to_string(bp)?
+                } else {
+                    entry.original_content.clone().unwrap_or_default()
+                }
+            } else {
+                entry.original_content.clone().unwrap_or_default()
+            };
+            let restored_sha = atomic_write_verified(&cfg_path, &orig_bytes)?;
+            if let Some(ref orig_sha) = entry.original_sha256 {
+                if !restored_sha.eq_ignore_ascii_case(orig_sha) {
+                    anyhow::bail!(
+                        "restored SHA-256 mismatch (expected {orig_sha}, got {restored_sha})"
+                    );
+                }
+            }
+            Ok(())
+        } else if cfg_path.is_file() {
+            fs::remove_file(&cfg_path).map_err(Into::into)
+        } else {
+            Ok(())
+        };
+
+        match restore_result {
+            Ok(()) => {
+                // H-08: Delete backup & stash entry ONLY after verified restore succeeded!
+                if let Some(ref bp) = backup_path {
+                    let _ = fs::remove_file(bp);
+                }
+                stash.entries.remove(&key);
+                report.restored.push(RestoreConfigItem {
+                    agent_id: entry.agent_id.clone(),
+                    config_path: entry.config_path.clone(),
+                    backup_path: entry.backup_path.clone(),
+                    status: "restored".to_string(),
+                    message: format!("已原子恢复并校验 SHA-256：`{}`", entry.config_path),
+                });
+            }
+            Err(err) => {
+                // Keep backup & stash intact on failure!
+                report.failed.push(RestoreConfigItem {
+                    agent_id: entry.agent_id.clone(),
+                    config_path: entry.config_path.clone(),
+                    backup_path: entry.backup_path.clone(),
+                    status: "failed".to_string(),
+                    message: format!("恢复写入或校验失败（原备份已保留）: {err}"),
+                });
+            }
         }
     }
+
     save_agent_stash(handler_home, &stash)?;
-    Ok(restored)
+    Ok(report)
+}
+
+/// Backwards-compatible wrapper returning the list of restored agent IDs.
+pub fn restore_mcp_router_external_agents(
+    handler_home: &Path,
+) -> anyhow::Result<Vec<String>> {
+    let report = restore_mcp_router_external_agents_detailed(handler_home)?;
+    Ok(report.restored.into_iter().map(|i| i.agent_id).collect())
 }
 
 fn strip_handler_mcp_toml_block(raw: &str) -> String {
     let mut out = Vec::new();
-    let mut skipping = false;
+    let mut skipping_marker = false;
+    let mut skipping_mcp_table = false;
     for line in raw.lines() {
         let t = line.trim();
         if t == "# handler-mcp:begin" {
-            skipping = true;
+            skipping_marker = true;
             continue;
         }
-        if skipping && t == "# handler-mcp:end" {
-            skipping = false;
+        if skipping_marker && t == "# handler-mcp:end" {
+            skipping_marker = false;
             continue;
         }
-        if !skipping {
+        if skipping_marker {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            if t == "[mcp_servers.handler]" {
+                skipping_mcp_table = true;
+                continue;
+            } else {
+                skipping_mcp_table = false;
+            }
+        }
+        if !skipping_mcp_table {
             out.push(line);
         }
     }

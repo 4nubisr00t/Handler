@@ -338,6 +338,11 @@ CREATE TABLE IF NOT EXISTS mcp_servers_v2 (
     allowed_agents_json TEXT NOT NULL DEFAULT '["*"]',
     last_probe_status TEXT,
     last_tool_count INTEGER DEFAULT 0,
+    last_tools_json TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    startup_timeout_secs INTEGER NOT NULL DEFAULT 60,
+    docker_image TEXT,
+    runtime_mode TEXT NOT NULL DEFAULT 'native',
     updated_at INTEGER NOT NULL
 );
 
@@ -354,4 +359,58 @@ CREATE TABLE IF NOT EXISTS mcp_call_logs (
 
 CREATE INDEX IF NOT EXISTS idx_mcp_call_logs_created ON mcp_call_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_mcp_call_logs_server ON mcp_call_logs(server_id, created_at DESC);
+
+-- v0.6.5 Trust Foundation: H-05 Verdict History Archive, H-04/H-06 Lane Outcomes, H-02 4D External Agent Capabilities
+CREATE TABLE IF NOT EXISTS jev_verdict_history (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    evidence_path TEXT NOT NULL,
+    evidence_sha256 TEXT NOT NULL,
+    jev_verdict_id TEXT NOT NULL,
+    judge_source TEXT NOT NULL,
+    verdict_summary TEXT NOT NULL,
+    verified_at TEXT NOT NULL,
+    archived_at TEXT NOT NULL,
+    archive_reason TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lane_outcomes (
+    lane_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    parent_agent_id TEXT,
+    fork_turns TEXT NOT NULL DEFAULT 'all',
+    lifecycle_state TEXT NOT NULL DEFAULT 'running',
+    execution_status TEXT NOT NULL DEFAULT 'unknown',
+    exit_code INTEGER,
+    termination_reason TEXT,
+    partial_output TEXT,
+    artifact_paths_json TEXT NOT NULL DEFAULT '[]',
+    host_kind TEXT,
+    permission_ceiling TEXT NOT NULL DEFAULT 'request_review',
+    ended_at TEXT,
+    last_confirmed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS external_agent_capabilities (
+    agent_id TEXT PRIMARY KEY,
+    installed INTEGER NOT NULL DEFAULT 0,
+    cli_version TEXT,
+    routed INTEGER NOT NULL DEFAULT 0,
+    authenticated TEXT NOT NULL DEFAULT 'unknown',
+    verified TEXT NOT NULL DEFAULT 'unknown',
+    session_profile TEXT NOT NULL DEFAULT 'persistent',
+    supports_session_resume INTEGER NOT NULL DEFAULT 0,
+    supports_approval_passthrough INTEGER NOT NULL DEFAULT 0,
+    supports_tool_calls INTEGER NOT NULL DEFAULT 0,
+    verified_for_version TEXT,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_jev_history_entity ON jev_verdict_history(entity_type, entity_id, archived_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lane_outcomes_run ON lane_outcomes(run_id, updated_at DESC);
 "#;

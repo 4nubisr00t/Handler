@@ -895,6 +895,8 @@ fn v061_six_dim_session_state_capabilities_steps_and_tdg_roundtrip() {
             evidence_path: Some("artifacts/recon.txt".to_string()),
             node_id: Some(n_surf.id.clone()),
             elapsed_ms: Some(42),
+            exit_code: Some(0),
+            termination_reason: None,
             created_at: chrono::Utc::now().to_rfc3339(),
         })
         .unwrap();
@@ -938,10 +940,13 @@ fn v064_skill_registry_state_mcp_v2_and_call_logs_roundtrip() {
         .unwrap();
     assert!(store.list_uninstalled_builtin_slugs().unwrap().is_empty());
 
-    // 2. Default builtin MCPs + custom discover MCP + agent auth matrix
+    // 2. Default builtin MCPs (cve, kb, docker, kali-mcp 15-tool bus) + custom discover MCP + agent auth matrix
     let seeded = store.seed_default_builtin_mcps().unwrap();
-    assert_eq!(seeded, 3);
+    assert_eq!(seeded, 4);
     assert_eq!(store.seed_default_builtin_mcps().unwrap(), 0);
+    let kali_seeded = store.get_mcp_server_v2("kali-mcp").unwrap().expect("kali-mcp default builtin");
+    assert!(kali_seeded.enabled);
+    assert_eq!(kali_seeded.last_tool_count, 15);
 
     let custom = McpServerV2Record {
         id: "trivy-mcp".to_string(),
@@ -956,6 +961,11 @@ fn v064_skill_registry_state_mcp_v2_and_call_logs_roundtrip() {
         allowed_agents: vec!["claude".to_string(), "codex".to_string()],
         last_probe_status: Some("ok".to_string()),
         last_tool_count: 4,
+        last_tools: vec!["trivy_scan_fs".to_string(), "trivy_scan_image".to_string()],
+        notes: "Container scanner".to_string(),
+        startup_timeout_secs: 90,
+        docker_image: Some("aquasec/trivy:latest".to_string()),
+        runtime_mode: "native".to_string(),
         updated_at: 0,
     };
     store.upsert_mcp_server_v2(&custom).unwrap();
@@ -964,6 +974,13 @@ fn v064_skill_registry_state_mcp_v2_and_call_logs_roundtrip() {
         .unwrap();
     let loaded = store.get_mcp_server_v2("trivy-mcp").unwrap().unwrap();
     assert_eq!(loaded.allowed_agents, vec!["grok".to_string()]);
+    assert_eq!(loaded.last_tools, vec!["trivy_scan_fs".to_string(), "trivy_scan_image".to_string()]);
+    store
+        .update_mcp_server_v2_probe_with_tools("trivy-mcp", "ok", &["t1".to_string(), "t2".to_string(), "t3".to_string()])
+        .unwrap();
+    let refreshed = store.get_mcp_server_v2("trivy-mcp").unwrap().unwrap();
+    assert_eq!(refreshed.last_tool_count, 3);
+    assert_eq!(refreshed.last_tools.len(), 3);
 
     // 3. MCP call logs & 7-day summary
     store

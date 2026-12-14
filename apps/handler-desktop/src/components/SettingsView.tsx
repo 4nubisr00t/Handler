@@ -92,12 +92,15 @@ interface SettingsViewProps {
 }
 
 const STRATEGIES = [
+  { id: "delegent_tiered", label: "delegent_tiered", hint: "指挥官+执行兵分层路由 (Delegent)" },
   { id: "quota_first", label: "quota_first", hint: "优先剩余配额最多" },
   { id: "speed_first", label: "speed_first", hint: "优先 P95 延迟最低" },
   { id: "drain_then_switch", label: "drain_then_switch", hint: "耗尽后切换" },
   { id: "specialty_match", label: "specialty_match", hint: "专长标签匹配" },
   { id: "fallback", label: "fallback", hint: "顺序容灾降级" },
 ];
+
+const BUILTIN_ROUTE_GROUPS = new Set(["legion", "judge", "local"]);
 
 const PROVIDER_PRESETS = [
   {
@@ -575,6 +578,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               max_output_tokens: 8192,
               specialties: [],
               quota_limit: null,
+              role: "general",
+              weight: 100,
+              enabled: true,
             },
           ]
         : [],
@@ -599,6 +605,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       exec_env: m.kind === "cli_agent" ? m.provider || "host" : null,
       specialties: m.specialties,
       quota_limit: m.quota_limit ?? null,
+      role: m.role ?? "general",
+      weight: m.weight ?? 100,
+      enabled: m.enabled ?? true,
     }));
     const specsMap: Record<number, string> = {};
     members.forEach((m, i) => {
@@ -630,6 +639,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             max_output_tokens: 8192,
             specialties: specs,
             quota_limit: quotaNum && quotaNum > 0 ? quotaNum : null,
+            role: editingGroup.strategy === "delegent_tiered" ? "soldier" : "general",
+            weight: 100,
+            enabled: true,
           }
         : {
             kind: "cli_agent",
@@ -641,6 +653,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             exec_env: newMemberAdapter === "cyberstrike" ? "wsl_kali" : "host",
             specialties: specs,
             quota_limit: quotaNum && quotaNum > 0 ? quotaNum : null,
+            role: editingGroup.strategy === "delegent_tiered" ? "soldier" : "general",
+            weight: 100,
+            enabled: true,
           };
     const nextIdx = editingGroup.members.length;
     setMemberSpecsInput((prev) => ({
@@ -875,6 +890,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       />
                     </div>
                   )}
+
+                  <div className="sm:col-span-2">
+                    <CapsuleSelect
+                      value={String(m.role ?? "general")}
+                      onChange={(val) =>
+                        updateDraftMember(idx, {
+                          role: val,
+                        })
+                      }
+                      options={[
+                        { value: "commander", label: "指挥官 Commander" },
+                        { value: "soldier", label: "执行兵 Soldier" },
+                        { value: "general", label: "通用 General" },
+                      ]}
+                      className="w-full bg-[var(--bg-canvas)] font-mono"
+                    />
+                  </div>
 
                   <div className="sm:col-span-2">
                     <input
@@ -2268,7 +2300,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-3">
                     <div className="flex items-center justify-between">
                       <div className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-                        <Server className="w-4 h-4 text-sky-400" /> 路由组管理器 (5-Strategy Router)
+                        <Server className="w-4 h-4 text-sky-400" /> 路由组管理器 (legion / judge / local + 自定义)
                       </div>
                       <span className="text-[11px] font-mono text-[var(--text-muted)]">
                         {bootstrap.routing_groups.length} 个路由组
@@ -2284,6 +2316,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         const isInlineEditing =
                           editingGroup !== null &&
                           editingGroupOriginalName === grp.name;
+                        const isBuiltinGroup = Boolean(
+                          grp.is_builtin || BUILTIN_ROUTE_GROUPS.has(grp.name),
+                        );
+                        const isTieredGroup =
+                          grp.name === "legion" || grp.strategy === "delegent_tiered";
+                        const handleQuickSwapRole = async (memberId: string, nextRole: "commander" | "soldier") => {
+                          try {
+                            const updatedMembers: RoutingGroupMemberInput[] = grp.members.map((mm) => ({
+                              kind: mm.kind === "cli_agent" ? "cli_agent" : "native_llm",
+                              id: mm.id,
+                              provider: mm.provider,
+                              model: mm.model,
+                              max_ctx: 131072,
+                              max_output_tokens: 8192,
+                              adapter: mm.kind === "cli_agent" ? mm.model || mm.id : null,
+                              exec_env: mm.kind === "cli_agent" ? mm.provider || "host" : null,
+                              specialties: mm.specialties,
+                              quota_limit: mm.quota_limit ?? null,
+                              role: mm.id === memberId ? nextRole : (mm.role ?? "general"),
+                              weight: mm.weight ?? 100,
+                              enabled: mm.enabled ?? true,
+                            }));
+                            await upsertRoutingGroup({
+                              name: grp.name,
+                              strategy: grp.strategy,
+                              members: updatedMembers,
+                            });
+                            await onRefreshBootstrap();
+                            onStatusToast(
+                              `已切换成员槽位为 ${nextRole === "commander" ? "指挥官 (Commander)" : "执行兵 (Soldier)"}`,
+                            );
+                          } catch (e) {
+                            onStatusToast(`槽位切换失败: ${String(e)}`);
+                          }
+                        };
                         return (
                           <div
                             key={grp.name}
@@ -2298,6 +2365,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 <span className="font-mono font-semibold text-sm text-[var(--text-primary)]">
                                   {grp.name}
                                 </span>
+                                {grp.display_name && (
+                                  <span className="text-[11px] text-[var(--text-secondary)]">
+                                    {grp.display_name}
+                                  </span>
+                                )}
+                                {isBuiltinGroup && (
+                                  <span className="px-2 py-0.5 rounded-full bg-sky-500/12 border border-sky-500/30 text-[9.5px] text-sky-300">
+                                    内置核心组
+                                  </span>
+                                )}
                                 <span className="px-2 py-0.5 rounded-full bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono text-[10px] text-[var(--text-muted)]">
                                   {grp.members.length} 成员
                                 </span>
@@ -2319,6 +2396,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={async () => {
+                                    if (!isBuiltinGroup) {
+                                      const ok = window.confirm(`确认删除自定义路由组「${grp.name}」？`);
+                                      if (!ok) return;
+                                    }
                                     try {
                                       if (isInlineEditing) {
                                         setEditingGroup(null);
@@ -2326,15 +2407,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                       }
                                       await deleteRoutingGroup(grp.name);
                                       await onRefreshBootstrap();
-                                      onStatusToast(`已删除路由组: ${grp.name}`);
+                                      onStatusToast(
+                                        isBuiltinGroup
+                                          ? `内置路由组 ${grp.name} 已重置为默认配置`
+                                          : `已删除自定义路由组: ${grp.name}`,
+                                      );
                                     } catch (e) {
-                                      onStatusToast(`删除失败: ${String(e)}`);
+                                      onStatusToast(`${isBuiltinGroup ? "重置" : "删除"}失败: ${String(e)}`);
                                     }
                                   }}
-                                  className="p-1.5 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-300"
-                                  title="删除路由组"
+                                  className={
+                                    isBuiltinGroup
+                                      ? "inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10.5px]"
+                                      : "p-1.5 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-300"
+                                  }
+                                  title={isBuiltinGroup ? "重置内置路由组为默认配置" : "删除自定义路由组"}
                                 >
-                                  <Trash2 className="w-3 h-3" />
+                                  {isBuiltinGroup ? (
+                                    <>
+                                      <RefreshCw className="w-3 h-3" />
+                                      <span>重置为默认</span>
+                                    </>
+                                  ) : (
+                                    <Trash2 className="w-3 h-3" />
+                                  )}
                                 </button>
                               </div>
                             </div>
@@ -2368,6 +2464,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
                             {isInlineEditing ? (
                               renderRoutingGroupEditor(false)
+                            ) : isTieredGroup ? (
+                              <div className="space-y-2.5">
+                                {([
+                                  {
+                                    slot: "commander" as const,
+                                    title: "指挥官（Commander）· 规划 / 漏洞链构造 / 综合报告",
+                                    accent: "text-amber-300",
+                                    items: grp.members.filter((m) => m.role === "commander"),
+                                  },
+                                  {
+                                    slot: "soldier" as const,
+                                    title: "执行兵（Soldier）· 侦察 / 扫描 / 初筛 / 批量工具验证",
+                                    accent: "text-sky-300",
+                                    items: grp.members.filter((m) => m.role !== "commander"),
+                                  },
+                                ]).map((sec) => (
+                                  <div key={sec.slot} className="space-y-1">
+                                    <div className={`text-[10.5px] font-semibold ${sec.accent}`}>
+                                      {sec.title} ({sec.items.length})
+                                    </div>
+                                    {sec.items.length === 0 ? (
+                                      <div className="px-3 py-1.5 rounded-xl bg-[var(--bg-card)]/60 border border-dashed border-[var(--border-subtle)] text-[10.5px] text-[var(--text-muted)]">
+                                        暂无该槽位成员（点击「编辑成员」添加或从另一槽位一键互换）
+                                      </div>
+                                    ) : (
+                                      sec.items.map((m) => {
+                                        const label =
+                                          m.model?.trim() || m.id?.trim() || m.kind || "agent";
+                                        const swapTo = sec.slot === "commander" ? "soldier" : "commander";
+                                        return (
+                                          <div
+                                            key={m.id}
+                                            className="px-3 py-2 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                                          >
+                                            <div className="flex items-center gap-2 min-w-0">
+                                              <span
+                                                className={`px-1.5 py-0.5 rounded font-mono text-[9.5px] ${
+                                                  sec.slot === "commander"
+                                                    ? "bg-amber-500/15 text-amber-300"
+                                                    : "bg-sky-500/15 text-sky-300"
+                                                }`}
+                                              >
+                                                {sec.slot === "commander" ? "Commander" : "Soldier"}
+                                              </span>
+                                              <span className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] font-mono text-[10px] text-[var(--text-muted)]">
+                                                {m.kind === "cli_agent" ? "CLI" : m.provider || "LLM"}
+                                              </span>
+                                              <span className="font-mono text-[var(--text-primary)] truncate">
+                                                {label}
+                                              </span>
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
+                                              <button
+                                                type="button"
+                                                onClick={() => void handleQuickSwapRole(m.id, swapTo)}
+                                                className="px-2 py-0.5 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
+                                                title="一键互换指挥官/执行兵槽位"
+                                              >
+                                                {swapTo === "commander" ? "升为指挥官" : "切为执行兵"}
+                                              </button>
+                                              <span>
+                                                P95 {m.p95_latency_ms != null ? `${m.p95_latency_ms}ms` : "-"}
+                                              </span>
+                                            </div>
+                                          </div>
+                                        );
+                                      })
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
                             ) : (
                               /* Member Rows with Quota Bar & P95 Latency */
                               <div className="space-y-1.5">
@@ -2392,6 +2559,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                         <span className="font-mono text-[var(--text-primary)] truncate">
                                           {label}
                                         </span>
+                                        {m.role && m.role !== "general" && (
+                                          <span className="px-1.5 py-0 rounded-full bg-sky-500/12 text-sky-300 font-mono text-[9.5px]">
+                                            {m.role}
+                                          </span>
+                                        )}
                                         {m.specialties.length > 0 && (
                                           <span className="text-[10px] text-sky-300 font-mono">
                                             [{m.specialties.join(",")}]

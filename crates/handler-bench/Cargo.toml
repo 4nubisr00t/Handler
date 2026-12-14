@@ -1,0 +1,22 @@
+[package]
+name = "handler-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+handler-core = { path = "../handler-core" }
+handler-store = { path = "../handler-store" }
+handler-runner = { path = "../handler-runner" }
+handler-gateway = { path = "../handler-gateway" }
+handler-swarm = { path = "../handler-swarm" }
+handler-mcp = { path = "../handler-mcp" }
+handler-judge = { path = "../handler-judge" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+anyhow.workspace = true
+tempfile.workspace = true
+toml.workspace = true

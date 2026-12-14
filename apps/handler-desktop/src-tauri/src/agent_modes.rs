@@ -305,9 +305,13 @@ pub async fn auto_extract_capabilities_and_findings(
     }
 
     let ev_path = ensure_evidence_file(ws, run_id, evidence_path_opt, "cap_ev", trimmed);
+    let ev_sha = handler_core::sha256_file_hex(Path::new(&ev_path))
+        .ok()
+        .filter(|(_, sz)| *sz > 0)
+        .map(|(h, _)| h);
     let mut persisted = Vec::new();
 
-    for (kind, label, detail, auto_jev_verified) in candidates {
+    for (kind, label, detail, _auto_jev_hint) in candidates {
         let mut rec = SessionCapabilityRecord::new(
             run_id,
             kind,
@@ -316,7 +320,14 @@ pub async fn auto_extract_capabilities_and_findings(
             ev_path.clone(),
         );
         rec.source_step_id = source_step_id.map(ToString::to_string);
-        rec.verified_by_jev = auto_jev_verified;
+        // H-05: Auto-extracted capabilities start in ArtifactReadable (NEVER self-verified without JEV verdict_id!).
+        rec.verified_by_jev = false;
+        rec.evidence_sha256 = ev_sha.clone();
+        rec.verification_state = if ev_sha.is_some() {
+            handler_core::VerificationState::ArtifactReadable
+        } else {
+            handler_core::VerificationState::Reported
+        };
 
         let (saved, was_new) = {
             let g = store.lock().await;
@@ -339,10 +350,9 @@ pub async fn auto_extract_capabilities_and_findings(
                     .with_evidence_path(ev_path.clone())
                     .with_capability_id(s.id.clone())
                     .with_parent_nodes(vec![parent_node_id.to_string()]);
-                    if s.verified_by_jev {
-                        cap_node.verdict_status = Some(handler_core::VerdictStatus::Confirmed);
-                        cap_node.confidence = Some(0.92);
-                    }
+                    cap_node.evidence_sha256 = s.evidence_sha256.clone();
+                    cap_node.verification_state = Some(s.verification_state);
+                    cap_node.confidence = None;
                     let cid = cap_node.id.clone();
                     if g.insert_node(&cap_node).is_ok() {
                         let _ = g.insert_edge(&GraphEdge::new(
@@ -583,9 +593,10 @@ pub fn build_desktop_judge_router(
     Ok(router)
 }
 
-/// JEV Trigger ①: validates a suspected finding / Flag via HardGate + CompositeJudgeRouter
-/// and writes a `Verdict` (+ `Capability` if Confirmed) into the concise tree graph.
-pub async fn run_jev_finding_validation(
+/// JEV Trigger ① (hash-bound v0.6.5 H-05): validates a suspected finding / Flag via HardGate
+/// or independent `judge` route group (`fork_turns = none`), verifying live evidence file readability & SHA-256.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_jev_finding_validation_bound(
     state: &DesktopState,
     ws: &Workspace,
     store: &Arc<Mutex<GraphStore>>,
@@ -596,10 +607,16 @@ pub async fn run_jev_finding_validation(
     command: &str,
     evidence_text: &str,
     evidence_path: &str,
-) -> Option<Verdict> {
+) -> Option<(Verdict, handler_core::JevVerdictBinding)> {
+    // H-05 hard guard: evidence file MUST exist, be non-empty, and be readable; compute live SHA-256.
+    let (live_sha256, byte_len) = handler_core::sha256_file_hex(Path::new(evidence_path)).ok()?;
+    if byte_len == 0 {
+        return None;
+    }
+
     let req = JudgeRequest {
         hypothesis: hypothesis.to_string(),
-        success_criteria: "Deterministic vulnerability diff or captured flag evidence".to_string(),
+        success_criteria: "Deterministic vulnerability diff or captured flag evidence (fork_turns=none independent audit)".to_string(),
         evidence_path: evidence_path.to_string(),
         http_diff: None,
         command_evidence: Some(CommandEvidence {
@@ -611,23 +628,20 @@ pub async fn run_jev_finding_validation(
         }),
     };
 
-    let verdict = match HardGateValidator.evaluate_deterministic(&req) {
-        Ok(HardGateOutcome::Decided(v)) => Some(v),
+    let (verdict, judge_source_label) = match HardGateValidator.evaluate_deterministic(&req) {
+        Ok(HardGateOutcome::Decided(v)) => (v, "hard_gate".to_string()),
         _ => {
-            if let Ok(router) = build_desktop_judge_router(state, cfg) {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    router.evaluate_detailed(req),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|o| o.verdict)
-            } else {
-                None
-            }
+            let router = build_desktop_judge_router(state, cfg).ok()?;
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                router.evaluate_detailed(req),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            (outcome.verdict, outcome.primary_backend)
         }
-    }?;
+    };
 
     let v_title = format!(
         "JEV Verdict ({}): {}",
@@ -635,19 +649,38 @@ pub async fn run_jev_finding_validation(
         truncate_preview(hypothesis, 42)
     );
     let clean_summary = extract_concise_evidence_summary(evidence_text, 240);
-    let v_node = GraphNode::new(
+    let verified_at = chrono::Utc::now().to_rfc3339();
+    let mut v_node = GraphNode::new(
         run_id,
         NodeType::Verdict,
         v_title.clone(),
         clean_summary.clone(),
     )
     .with_verdict(&verdict);
+    v_node.evidence_sha256 = Some(live_sha256.clone());
+    v_node.jev_verdict_id = Some(v_node.id.clone());
+    v_node.verified_at = Some(verified_at.clone());
+    v_node.verification_state = Some(if verdict.is_confirmed() {
+        handler_core::VerificationState::JevVerified
+    } else {
+        handler_core::VerificationState::ArtifactReadable
+    });
+
+    let binding = handler_core::JevVerdictBinding {
+        jev_verdict_id: v_node.id.clone(),
+        evidence_path: evidence_path.to_string(),
+        evidence_sha256: live_sha256.clone(),
+        verified_at: verified_at.clone(),
+        judge_source: judge_source_label,
+        summary: clean_summary.clone(),
+    };
 
     let g = store.lock().await;
     let existing_nodes = g.list_nodes(run_id).unwrap_or_default();
     let dup_verdict = existing_nodes.iter().any(|n| {
         n.node_type == NodeType::Verdict
             && n.verdict_status == Some(verdict.status())
+            && n.evidence_sha256.as_deref() == Some(live_sha256.as_str())
             && (n.title.eq_ignore_ascii_case(&v_title)
                 || n.title.to_ascii_lowercase().contains(&truncate_preview(hypothesis, 24).to_ascii_lowercase()))
     });
@@ -666,13 +699,17 @@ pub async fn run_jev_finding_validation(
                         || n.title.to_ascii_lowercase().contains(&truncate_preview(hypothesis, 20).to_ascii_lowercase()))
             });
             if !dup_cap {
-                let cap = GraphNode::new(
+                let mut cap = GraphNode::new(
                     run_id,
                     NodeType::Capability,
                     cap_title,
                     truncate_preview(&clean_summary, 200),
                 )
                 .with_evidence_path(evidence_path);
+                cap.evidence_sha256 = Some(live_sha256);
+                cap.jev_verdict_id = Some(v_node.id.clone());
+                cap.verified_at = Some(verified_at);
+                cap.verification_state = Some(handler_core::VerificationState::JevVerified);
                 if g.insert_node(&cap).is_ok() {
                     let _ = g.insert_edge(&GraphEdge::new(
                         run_id,
@@ -685,7 +722,37 @@ pub async fn run_jev_finding_validation(
         }
     }
     let _ = ws;
-    Some(verdict)
+    Some((verdict, binding))
+}
+
+/// Backwards-compatible wrapper around `run_jev_finding_validation_bound`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_jev_finding_validation(
+    state: &DesktopState,
+    ws: &Workspace,
+    store: &Arc<Mutex<GraphStore>>,
+    run_id: &str,
+    milestone_id: &str,
+    cfg: &GlobalConfig,
+    hypothesis: &str,
+    command: &str,
+    evidence_text: &str,
+    evidence_path: &str,
+) -> Option<Verdict> {
+    run_jev_finding_validation_bound(
+        state,
+        ws,
+        store,
+        run_id,
+        milestone_id,
+        cfg,
+        hypothesis,
+        command,
+        evidence_text,
+        evidence_path,
+    )
+    .await
+    .map(|(v, _)| v)
 }
 
 pub fn extract_concise_evidence_summary(raw: &str, max_chars: usize) -> String {
@@ -784,42 +851,24 @@ fn materialize_requested_artifacts(ws: &Workspace, objective: &str, content: &st
 }
 
 pub fn master_worker_extra_tools() -> Vec<Value> {
-    master_worker_extra_tools_with_clis(&[])
+    master_worker_extra_tools_builtin_only()
 }
 
-pub fn master_worker_extra_tools_for_state(state: &DesktopState) -> Vec<Value> {
-    let clis = list_available_external_cli_agents(state);
-    master_worker_extra_tools_with_clis(&clis)
+/// Module 2 (§3.1): MasterWorker mode strictly exposes ONLY the 7 built-in specialist subagents
+/// (routing via `legion` commander/soldier slots) and completely hides external CLIs to eliminate
+/// non-cluster HarnessTax and cold-start overhead.
+pub fn master_worker_extra_tools_for_state(_state: &DesktopState) -> Vec<Value> {
+    master_worker_extra_tools_builtin_only()
 }
 
-fn master_worker_extra_tools_with_clis(installed_clis: &[(String, String, String)]) -> Vec<Value> {
-    let cli_hint = if installed_clis.is_empty() {
-        "or an installed external CLI agent (`claude`, `codex`, `grok`, `cyberstrike`, `opencode`)".to_string()
-    } else {
-        let names: Vec<String> = installed_clis
-            .iter()
-            .map(|(id, label, env)| format!("`{id}` ({label}, {env})"))
-            .collect();
-        format!(
-            "OR an ALREADY INSTALLED & ENABLED external CLI agent on this machine: {} — actively prefer delegating focused parallel tasks (e.g. `grok` for fast parallel code/web audit, `codex`/`claude` for deep exploit engineering, `cyberstrike` for pentest automation) across these installed CLIs",
-            names.join(", ")
-        )
-    };
-    let specialist_ids = if installed_clis.is_empty() {
-        "recon_scout, web_auditor, crypto_decoder, pwn_reverse, exploit_builder, forensics_observer, ai_security_auditor, claude, codex, grok, cyberstrike, opencode".to_string()
-    } else {
-        let extra: Vec<String> = installed_clis.iter().map(|(id, _, _)| id.clone()).collect();
-        format!(
-            "External CLI (installed NOW: {}), or built-in specialist: recon_scout, web_auditor, crypto_decoder, pwn_reverse, exploit_builder, forensics_observer, ai_security_auditor",
-            extra.join(", ")
-        )
-    };
+fn master_worker_extra_tools_builtin_only() -> Vec<Value> {
+    let specialist_ids = "recon_scout, web_auditor, crypto_decoder, pwn_reverse, exploit_builder, forensics_observer, ai_security_auditor";
     vec![
         json!({
             "type": "function",
             "function": {
                 "name": "delegate_to_worker",
-                "description": format!("Delegate a concrete execution/forensics/decoding/exploitation/code-audit/AI-security micro-task to a Specialist Subagent (`recon_scout`, `web_auditor`, `crypto_decoder`, `pwn_reverse`, `exploit_builder`, `forensics_observer`, `ai_security_auditor`) {cli_hint}. You can emit multiple `delegate_to_worker` calls in the SAME turn—Handler executes them concurrently in parallel (up to configured concurrency, max 16). Returns verified output summary and evidence_path."),
+                "description": "Delegate a focused micro-task to a built-in Specialist Subagent (`recon_scout`, `web_auditor`, `crypto_decoder`, `pwn_reverse`, `exploit_builder`, `forensics_observer`, `ai_security_auditor`) following the active main route (or using the Handler routing group's Soldier slot when a Handler routing group is selected). External CLIs are restricted to Cluster (Swarm) mode only.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -829,7 +878,7 @@ fn master_worker_extra_tools_with_clis(installed_clis: &[(String, String, String
                         },
                         "specialist": {
                             "type": "string",
-                            "description": format!("Specialist preset or installed external CLI agent id: {specialist_ids}.")
+                            "description": format!("Built-in specialist preset id: {specialist_ids}.")
                         },
                         "command_hint": {
                             "type": "string",
@@ -1269,35 +1318,53 @@ fn filter_tools_for_specialist(all_tools: Vec<Value>, worker_id: &str, role: &st
                 return false;
             }
             if is_ai_sec {
-                // Role-based MCP pruning for AI Security Auditor: cve, aig-mcp-scan (via mcp_call_server), kali_mcp (HTTP/fingerprint), Read/Grep
                 return n.starts_with("cve_")
                     || n.starts_with("mcp__kali_mcp__")
+                    || n.starts_with("mcp__cyberchef__")
+                    || n.starts_with("container_")
                     || n.starts_with("mcp__aig")
                     || matches!(
                         n,
                         "mcp_call_server"
+                            | "Skill"
                             | "Read"
                             | "Write"
+                            | "Edit"
                             | "Grep"
                             | "Glob"
                             | "list_dir"
                             | "kb_search"
                             | "kb_read"
+                            | "memory_search"
+                            | "memory_read"
+                            | "start_background_task"
+                            | "check_background_task"
+                            | "stop_background_task"
+                            | "run_shell"
                             | "report_capability"
                             | "report_finding"
                     );
             }
             if is_crypto {
                 return n.starts_with("mcp__cyberchef__")
+                    || n.starts_with("container_")
                     || matches!(
                         n,
-                        "Read"
+                        "mcp_call_server"
+                            | "Skill"
+                            | "Read"
                             | "Write"
                             | "Edit"
                             | "Grep"
                             | "Glob"
+                            | "list_dir"
                             | "kb_search"
                             | "kb_read"
+                            | "memory_search"
+                            | "memory_read"
+                            | "start_background_task"
+                            | "check_background_task"
+                            | "stop_background_task"
                             | "run_shell"
                             | "report_capability"
                             | "report_finding"
@@ -1306,14 +1373,21 @@ fn filter_tools_for_specialist(all_tools: Vec<Value>, worker_id: &str, role: &st
             if is_recon {
                 return n.starts_with("mcp__kali_mcp__")
                     || n.starts_with("mcp__cyberchef__")
+                    || n.starts_with("cve_")
+                    || n.starts_with("container_")
                     || matches!(
                         n,
                         "mcp_call_server"
+                            | "Skill"
                             | "Read"
                             | "Write"
                             | "Grep"
                             | "Glob"
                             | "list_dir"
+                            | "kb_search"
+                            | "kb_read"
+                            | "memory_search"
+                            | "memory_read"
                             | "start_background_task"
                             | "check_background_task"
                             | "stop_background_task"
@@ -1325,15 +1399,22 @@ fn filter_tools_for_specialist(all_tools: Vec<Value>, worker_id: &str, role: &st
             if is_pwn {
                 return n.starts_with("container_")
                     || n.starts_with("mcp__cyberchef__")
+                    || n.starts_with("mcp__kali_mcp__")
+                    || n.starts_with("cve_")
                     || matches!(
                         n,
-                        "Read"
+                        "mcp_call_server"
+                            | "Skill"
+                            | "Read"
                             | "Write"
                             | "Edit"
                             | "Grep"
                             | "Glob"
                             | "list_dir"
                             | "kb_search"
+                            | "kb_read"
+                            | "memory_search"
+                            | "memory_read"
                             | "start_background_task"
                             | "check_background_task"
                             | "stop_background_task"
@@ -1346,15 +1427,21 @@ fn filter_tools_for_specialist(all_tools: Vec<Value>, worker_id: &str, role: &st
                 return n.starts_with("mcp__kali_mcp__")
                     || n.starts_with("mcp__cyberchef__")
                     || n.starts_with("cve_")
+                    || n.starts_with("container_")
                     || matches!(
                         n,
                         "mcp_call_server"
+                            | "Skill"
                             | "Read"
                             | "Write"
                             | "Edit"
                             | "Grep"
                             | "Glob"
+                            | "list_dir"
                             | "kb_search"
+                            | "kb_read"
+                            | "memory_search"
+                            | "memory_read"
                             | "start_background_task"
                             | "check_background_task"
                             | "stop_background_task"
@@ -1363,7 +1450,7 @@ fn filter_tools_for_specialist(all_tools: Vec<Value>, worker_id: &str, role: &st
                             | "report_finding"
                     );
             }
-            // Default specialist (exploit_builder / general worker): compact high-value MCP + core toolset
+            // Default specialist (exploit_builder / general worker): full MCP + Docker + Skill + KB + core toolset
             n.starts_with("mcp__kali_mcp__")
                 || n.starts_with("mcp__cyberchef__")
                 || n.starts_with("container_")
@@ -1371,6 +1458,7 @@ fn filter_tools_for_specialist(all_tools: Vec<Value>, worker_id: &str, role: &st
                 || matches!(
                     n,
                     "mcp_call_server"
+                        | "Skill"
                         | "Read"
                         | "Write"
                         | "Edit"
@@ -1380,6 +1468,7 @@ fn filter_tools_for_specialist(all_tools: Vec<Value>, worker_id: &str, role: &st
                         | "kb_search"
                         | "kb_read"
                         | "memory_search"
+                        | "memory_read"
                         | "start_background_task"
                         | "check_background_task"
                         | "stop_background_task"
@@ -1499,19 +1588,24 @@ pub async fn run_scoped_worker_subloop<FS>(
     cancel: &CancellationToken,
     task_started: Instant,
     on_swarm_event: &mut FS,
-) -> (String, Vec<StepStreamItem>, Option<String>)
+) -> (String, Vec<StepStreamItem>, Option<String>, handler_core::LaneOutcome)
 where
     FS: FnMut(SwarmEvent) + Send,
 {
     let sub_started = Instant::now();
     let sub_cancel = cancel.child_token();
+    // Resolve the effective worker LLM target up-front: strictly inherits `target` unless
+    // `target.route_group` explicitly points to a Handler `DelegentTiered` routing group.
+    let mut worker_target = crate::agent::resolve_soldier_llm_target(state, cfg, target);
+    worker_target.max_output_tokens = worker_target.max_output_tokens.min(4096).max(1024);
+
     let live_disp_id = start_subagent_dispatch_record(
         state,
         run_id,
         worker_id,
         role,
         host_env,
-        Some(&target.model),
+        Some(&worker_target.model),
         objective,
     );
     let mut disp_guard = SubagentDispatchGuard::new(state, run_id, live_disp_id.clone());
@@ -1587,10 +1681,8 @@ where
         json!({ "role": "user", "content": objective }),
     ];
 
-    // Reuse connection-pooled HTTP client & cap worker output tokens for fast specialist turns.
+    // Reuse connection-pooled HTTP client with the resolved `worker_target`.
     let http = &state.shared_http;
-    let mut worker_target = target.clone();
-    worker_target.max_output_tokens = worker_target.max_output_tokens.min(4096).max(1024);
 
     let all_tools = crate::agent::build_runtime_tools_schema(state);
     let tools = filter_tools_for_specialist(all_tools, worker_id, role);
@@ -1639,8 +1731,8 @@ where
             Err(err) => {
                 if detect_rate_limit_signal(&err) {
                     state.gateway.router.record_rate_limited(
-                        &target.provider_id,
-                        &format!("{}:{}", target.provider_id, target.model),
+                        &worker_target.provider_id,
+                        &format!("{}:{}", worker_target.provider_id, worker_target.model),
                         60,
                     );
                 }
@@ -1662,7 +1754,7 @@ where
                     worker_id,
                     role,
                     host_env,
-                    Some(&target.model),
+                    Some(&worker_target.model),
                     objective,
                     &err_summary,
                     best_evidence.as_deref(),
@@ -1676,11 +1768,50 @@ where
                     run_id,
                     &bg_task.id,
                     "failed",
-                    Some(1),
+                    None,
                     &err_summary,
                     elapsed,
                 );
-                return (err_summary, worker_steps, best_evidence);
+                let now_rfc = chrono::Utc::now().to_rfc3339();
+                let _ = g.upsert_lane_outcome(&handler_store::PersistedLaneOutcomeRecord {
+                    lane_id: live_disp_id.clone().unwrap_or_else(|| worker_id.to_string()),
+                    run_id: run_id.to_string(),
+                    agent_id: worker_id.to_string(),
+                    parent_agent_id: Some("commander".to_string()),
+                    fork_turns: handler_core::enforce_anti_bias_fork_policy(
+                        role,
+                        handler_core::ForkTurnsPolicy::All,
+                    ),
+                    lifecycle_state: handler_core::ProcessLifecycleState::Stopped,
+                    outcome: handler_core::LaneOutcome::failed(
+                        None,
+                        err_summary.clone(),
+                        Some(err_summary.clone()),
+                        best_evidence.iter().cloned().collect(),
+                    ),
+                    host_kind: Some(host_env.to_string()),
+                    permission_ceiling: if role.to_ascii_lowercase().contains("observer") {
+                        handler_core::PermissionCeiling::ReadOnly
+                    } else {
+                        handler_core::PermissionCeiling::from_jev_guard_mode(
+                            state.get_effective_jev_guard_mode(run_id),
+                        )
+                    },
+                    ended_at: Some(now_rfc.clone()),
+                    last_confirmed_at: now_rfc.clone(),
+                    updated_at: now_rfc,
+                });
+                return (
+                    err_summary.clone(),
+                    worker_steps,
+                    best_evidence.clone(),
+                    handler_core::LaneOutcome::failed(
+                        None,
+                        err_summary.clone(),
+                        Some(err_summary),
+                        best_evidence.into_iter().collect(),
+                    ),
+                );
             }
         };
 
@@ -1871,8 +2002,18 @@ where
     }
 
     let final_elapsed = sub_started.elapsed().as_millis() as u64;
+    let final_outcome = if sub_cancel.is_cancelled() {
+        handler_core::LaneOutcome::cancelled(
+            None,
+            "worker_cancelled",
+            if final_summary.trim().is_empty() { None } else { Some(final_summary.clone()) },
+            best_evidence.iter().cloned().collect(),
+        )
+    } else {
+        handler_core::LaneOutcome::succeeded(Some(0), best_evidence.iter().cloned().collect())
+    };
     let final_status = if sub_cancel.is_cancelled() {
-        "stopped"
+        "cancelled"
     } else {
         "completed"
     };
@@ -1883,7 +2024,7 @@ where
         worker_id,
         role,
         host_env,
-        Some(&target.model),
+        Some(&worker_target.model),
         objective,
         &final_summary,
         best_evidence.as_deref(),
@@ -1897,12 +2038,39 @@ where
         run_id,
         &bg_task.id,
         final_status,
-        Some(if final_status == "completed" { 0 } else { 1 }),
+        final_outcome.exit_code,
         &truncate_preview(&final_summary, 800),
         final_elapsed,
     );
+    {
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        let g = store.lock().await;
+        let _ = g.upsert_lane_outcome(&handler_store::PersistedLaneOutcomeRecord {
+            lane_id: live_disp_id.clone().unwrap_or_else(|| worker_id.to_string()),
+            run_id: run_id.to_string(),
+            agent_id: worker_id.to_string(),
+            parent_agent_id: Some("commander".to_string()),
+            fork_turns: handler_core::enforce_anti_bias_fork_policy(
+                role,
+                handler_core::ForkTurnsPolicy::All,
+            ),
+            lifecycle_state: handler_core::ProcessLifecycleState::Stopped,
+            outcome: final_outcome.clone(),
+            host_kind: Some(host_env.to_string()),
+            permission_ceiling: if role.to_ascii_lowercase().contains("observer") {
+                handler_core::PermissionCeiling::ReadOnly
+            } else {
+                handler_core::PermissionCeiling::from_jev_guard_mode(
+                    state.get_effective_jev_guard_mode(run_id),
+                )
+            },
+            ended_at: Some(now_rfc.clone()),
+            last_confirmed_at: now_rfc.clone(),
+            updated_at: now_rfc,
+        });
+    }
 
-    (final_summary, worker_steps, best_evidence)
+    (final_summary, worker_steps, best_evidence, final_outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1969,7 +2137,7 @@ where
         "Read-only Observer Audit:\nClaim: {target_claim}\nEvidence Path: {}\nVerify strictly from existing files without editing or running exploits.",
         evidence_path.unwrap_or("(none)")
     );
-    let (summary, sub_steps, ev_opt) = run_scoped_worker_subloop(
+    let (summary, sub_steps, ev_opt, outcome) = run_scoped_worker_subloop(
         state,
         ws,
         store,
@@ -1979,22 +2147,38 @@ where
         host_env,
         "observer-1",
         "Observer",
-        "You are a read-only forensic Observer. Verify claims strictly against disk evidence without editing or running exploits.",
+        "You are a read-only forensic Observer (fork_turns=none, PermissionCeiling=read_only). Verify claims strictly against disk evidence without editing or running exploits.",
         &objective,
-        &core_state.render_prompt_markdown(),
+        // H-05 / Anti-Bias (`fork_turns = none`): NEVER pass parent hypotheses/reasoning history into Observer!
+        "[Anti-Bias Isolation: fork_turns=none — rely strictly on the raw evidence file(s) specified above.]",
         cancel,
         task_started,
         on_swarm_event,
     )
     .await;
+    let _ = core_state;
+    // H-04: Preserve true terminal outcome (Failed / Cancelled / TimedOut / Succeeded) — NEVER coerce API failure to `done / exit=0`!
+    let status_str = outcome.status.step_status_str().to_string();
+    let detail_str = if outcome.status == handler_core::ExecutionStatus::Succeeded {
+        format!("完成 {} 步只读核验", sub_steps.len())
+    } else {
+        format!(
+            "只读核验未完成 ({}): {}",
+            outcome.status.as_str(),
+            outcome
+                .termination_reason
+                .as_deref()
+                .unwrap_or("unknown error")
+        )
+    };
     let item = StepStreamItem {
         id: format!("obs_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         kind: "subagent:forensics_observer".to_string(),
         title: format!("Observer 审计: {}", truncate_preview(target_claim, 48)),
-        detail: format!("完成 {} 步只读核验", sub_steps.len()),
-        status: Some("done".to_string()),
+        detail: detail_str,
+        status: Some(status_str),
         output_preview: Some(truncate_preview(&summary, 1800)),
-        exit_code: Some(0),
+        exit_code: outcome.exit_code,
         verdict_status: None,
         evidence_path: ev_opt,
         elapsed_ms: Some(started.elapsed().as_millis() as u64),
@@ -2019,6 +2203,7 @@ pub async fn execute_master_worker_delegation<FS, FT>(
     core_state: &CoreStateBlock,
     objective: &str,
     command_hint: Option<&str>,
+    allow_external_cli: bool,
     cancel: &CancellationToken,
     task_started: Instant,
     on_swarm_event: &mut FS,
@@ -2038,20 +2223,57 @@ where
     let (preset_id, preset_label, preset_guidance) =
         resolve_preset_specialist(raw_choice, objective);
 
-    // Check if an installed external CLI agent was requested explicitly (by user selector or coordinator tool call)
-    let installed_cli = if let Some(choice) = raw_choice {
-        let norm_cli = normalize_external_cli_alias(choice);
-        state
-            .detect_external_agents()
-            .into_iter()
-            .find(|a| {
-                a.installed
-                    && a.enabled
-                    && a.gateway_bound
-                    && (a.id.eq_ignore_ascii_case(&norm_cli)
-                        || a.binary.eq_ignore_ascii_case(&norm_cli)
-                        || a.label.eq_ignore_ascii_case(choice.trim()))
-            })
+    // Module 2 (§3.1) hard gate: external CLIs are strictly restricted to Cluster (Swarm) mode.
+    if !allow_external_cli {
+        if let Some(choice) = raw_choice {
+            let norm_cli = normalize_external_cli_alias(choice);
+            let is_known_ext = matches!(
+                norm_cli.as_str(),
+                "claude" | "codex" | "grok" | "cyberstrike" | "opencode" | "gemini"
+            ) || state.detect_external_agents().iter().any(|a| {
+                a.id.eq_ignore_ascii_case(&norm_cli)
+                    || a.binary.eq_ignore_ascii_case(&norm_cli)
+                    || a.label.eq_ignore_ascii_case(choice.trim())
+            });
+            if is_known_ext {
+                let err_msg = format!(
+                    "EXTERNAL_AGENT_CLUSTER_ONLY: 外部 CLI Agent `{choice}` 仅允许在集群（Cluster/Swarm）模式下调用；当前模式请委派内置专家（recon_scout / web_auditor / crypto_decoder / pwn_reverse / exploit_builder / forensics_observer / ai_security_auditor）。"
+                );
+                let step = StepStreamItem {
+                    id: format!("mw_ext_blocked_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                    kind: "subagent:delegate_to_worker".to_string(),
+                    title: format!("已拒绝外部 CLI `{choice}` (EXTERNAL_AGENT_CLUSTER_ONLY)"),
+                    detail: "EXTERNAL_AGENT_CLUSTER_ONLY".to_string(),
+                    status: Some("error".to_string()),
+                    output_preview: Some(err_msg.clone()),
+                    exit_code: None,
+                    verdict_status: None,
+                    evidence_path: None,
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                };
+                return (err_msg, step);
+            }
+        }
+    }
+
+    // Check if an installed external CLI agent was requested explicitly (Cluster mode only)
+    let installed_cli = if allow_external_cli {
+        if let Some(choice) = raw_choice {
+            let norm_cli = normalize_external_cli_alias(choice);
+            state
+                .detect_external_agents()
+                .into_iter()
+                .find(|a| {
+                    a.installed
+                        && a.enabled
+                        && a.gateway_bound
+                        && (a.id.eq_ignore_ascii_case(&norm_cli)
+                            || a.binary.eq_ignore_ascii_case(&norm_cli)
+                            || a.label.eq_ignore_ascii_case(choice.trim()))
+                })
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -2116,15 +2338,33 @@ where
             .filter(|p| p.starts_with('/') && !p.starts_with("/mnt/"))
             .map(|p| format!(" (WSL Linux path: `{p}`; if invoking bash/WSL use `wsl.exe -d {} -- bash -lc '...'`)", cfg.shell.wsl_distro))
             .unwrap_or_default();
+        let enabled_mcp_brief: Vec<String> = state
+            .load_mcp_v2_servers()
+            .into_iter()
+            .filter(|m| m.enabled)
+            .map(|m| format!("{}({})", m.id, m.last_tool_count))
+            .collect();
+        let gw_listen_hint = state
+            .gateway_listen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let kb_dir_hint = state.handler_home().join("kb").display().to_string();
+        let skills_dir_hint = state.skills_dir.display().to_string();
         let full_prompt = format!(
-            "{}\n\n## Fast Headless Subagent Micro-Task\nObjective: {}\n{}\nWorkspace root: `{}`{}\nSTRICT SPEED CONTRACT:\n- You have a strict 90s / 5-turn budget. Finish fast!\n- Do NOT recursively inspect or re-read unrelated workspace files; jump straight to the assigned probe/audit.\n- Combine multiple HTTP/file probes into a single compact Python or shell command.\n- If the objective specifies an output file (e.g. `artifacts/...`), write it directly, and ALWAYS return a concise verified conclusion with concrete findings & evidence.",
+            "{}\n\n## Autonomous External Subagent Deep-Dive Assignment\nObjective: {}\n{}\nWorkspace root: `{}`{}\n\n### Available Handler Local Arsenal\n- **Handler Unified MCP Router**: `http://{}/mcp` (JSON-RPC 2.0 `tools/list` & `tools/call`; enabled MCPs: {})\n- **WSL2 Kali Toolchain**: `wsl.exe -d {} -- bash -lc '<cmd>'` (nmap/ffuf/feroxbuster/nuclei/httpx/katana/sqlmap/gdb/radare2/binwalk/tshark/zsteg/one_gadget/hydra/john/impacket/nxc/pwntools/pycryptodome/gmpy2)\n- **Docker Workbench**: Local Docker CLI available for isolated toolchains (pwn-toolchain, misc-forensics, sagemath, cyberchef-mcp_v4, playwright)\n- **Handler Skills & Knowledge Base**: Skills at `{}` | Knowledge Base at `{}` (read relevant playbooks/writeups before guessing)\n\n### Deep-Dive & Zero-Schrödinger JEV Contract\n- You have up to **480 seconds (8 minutes)** to drive this attack line all the way to a **JEV-verifiable conclusion**.\n- Do NOT quit early after a superficial check: test multiple hypotheses, combine batch probes in Python scripts, invoke local Kali/Docker/MCP tools as needed, and verify every claim with real execution output.\n- **Zero-Schrödinger Rule**: Never guess or fabricate findings, flags, or tool outputs. Write reproducible PoCs/evidence logs under `artifacts/` and return concrete observed evidence (`Confirmed` with PoC/Diff/Flag, or `Refuted` with solid negative proof).",
             core_state.render_prompt_markdown(),
             objective,
             command_hint
                 .map(|h| format!("Suggested command: {h}"))
                 .unwrap_or_default(),
             ws_root_str,
-            wsl_path_hint
+            wsl_path_hint,
+            gw_listen_hint,
+            enabled_mcp_brief.join(", "),
+            cfg.shell.wsl_distro,
+            skills_dir_hint,
+            kb_dir_hint,
         );
         on_swarm_event(SwarmEvent::WorkerStarted {
             worker_id: cli.id.clone(),
@@ -2151,7 +2391,7 @@ where
                 &full_prompt,
                 Some(ws.root()),
                 cli.bound_model.as_deref(),
-                120,
+                480,
                 move |step| {
                     let snapshot = {
                         let mut g = live_steps_cb.lock().unwrap_or_else(|e| e.into_inner());
@@ -2174,15 +2414,127 @@ where
         match dispatch_outcome {
             Ok(res) if res.used_live_cli => {
                 let trimmed_out = res.output.trim();
+                let outcome = res.lane_outcome.clone().unwrap_or_else(|| {
+                    if res.exit_code == Some(0) {
+                        handler_core::LaneOutcome::succeeded(res.exit_code, Vec::new())
+                    } else {
+                        handler_core::LaneOutcome::failed(
+                            res.exit_code,
+                            "external cli non-zero exit",
+                            Some(trimmed_out.to_string()),
+                            Vec::new(),
+                        )
+                    }
+                });
                 let looks_like_cli_error = trimmed_out.is_empty()
                     || trimmed_out.chars().count() < 12
                     || trimmed_out.starts_with("Error: Session not found")
                     || trimmed_out.starts_with("调用 `");
-                let has_partial_conclusion =
-                    trimmed_out.starts_with("[已达 ") && trimmed_out.chars().count() >= 80;
-                let succeeded_with_conclusion =
-                    (res.exit_code == Some(0) && !looks_like_cli_error) || has_partial_conclusion;
+                // H-04 hard rule: TimedOut or non-zero exit is NEVER counted as succeeded regardless of summary length!
+                let succeeded_with_conclusion = outcome.status
+                    == handler_core::ExecutionStatus::Succeeded
+                    && res.exit_code == Some(0)
+                    && !looks_like_cli_error;
                 let elapsed = started.elapsed().as_millis() as u64;
+
+                if outcome.status == handler_core::ExecutionStatus::TimedOut {
+                    let unique_tag = cli_disp_id
+                        .as_deref()
+                        .and_then(|s| s.rsplit('_').next())
+                        .unwrap_or("timeout");
+                    let ev_path = ws
+                        .run_artifacts_dir(run_id)
+                        .join(format!("worker_{}_{}_partial.log", cli.id, unique_tag));
+                    let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
+                    let partial_body = outcome
+                        .partial_output
+                        .as_deref()
+                        .unwrap_or(trimmed_out);
+                    let _ = fs::write(&ev_path, partial_body);
+                    let ev_str = ev_path.display().to_string();
+                    let recorded_steps = if !res.steps.is_empty() {
+                        res.steps.clone()
+                    } else {
+                        live_steps_acc.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    };
+                    let item = StepStreamItem {
+                        id: format!("mw_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+                        kind: format!("subagent:{}", cli.id),
+                        title: format!("{}: {} (超时·保留部分输出)", cli_display, truncate_preview(objective, 40)),
+                        detail: format!(
+                            "timed_out · exit=未知 · {} 步 · {}",
+                            recorded_steps.len(),
+                            cli.exec_env
+                        ),
+                        status: Some("timed_out".to_string()),
+                        output_preview: Some(truncate_preview(partial_body, 1800)),
+                        exit_code: None,
+                        verdict_status: None,
+                        evidence_path: Some(ev_str.clone()),
+                        elapsed_ms: Some(elapsed),
+                    };
+                    finish_subagent_dispatch_record(
+                        state,
+                        cli_disp_id.as_deref(),
+                        run_id,
+                        &cli.id,
+                        &cli_display,
+                        &cli.exec_env,
+                        Some(effective_model_label),
+                        objective,
+                        partial_body,
+                        Some(&ev_str),
+                        &recorded_steps,
+                        elapsed as i64,
+                        "timed_out",
+                        0,
+                    );
+                    cli_guard.mark_finished();
+                    state.finish_background_task(
+                        run_id,
+                        &cli_bg.id,
+                        "timed_out",
+                        None,
+                        &truncate_preview(partial_body, 800),
+                        elapsed,
+                    );
+                    {
+                        let now_rfc = chrono::Utc::now().to_rfc3339();
+                        let g = store.lock().await;
+                        let _ = g.upsert_lane_outcome(&handler_store::PersistedLaneOutcomeRecord {
+                            lane_id: cli_disp_id.clone().unwrap_or_else(|| cli.id.clone()),
+                            run_id: run_id.to_string(),
+                            agent_id: cli.id.clone(),
+                            parent_agent_id: Some("commander".to_string()),
+                            fork_turns: handler_core::ForkTurnsPolicy::All,
+                            lifecycle_state: res
+                                .termination_record
+                                .as_ref()
+                                .map(|t| t.state)
+                                .unwrap_or(handler_core::ProcessLifecycleState::Stopped),
+                            outcome: handler_core::LaneOutcome::timed_out(
+                                outcome
+                                    .termination_reason
+                                    .unwrap_or_else(|| "external_cli_timed_out".to_string()),
+                                Some(partial_body.to_string()),
+                                vec![ev_str.clone()],
+                            ),
+                            host_kind: Some(cli.exec_env.clone()),
+                            permission_ceiling: handler_core::PermissionCeiling::from_jev_guard_mode(
+                                state.get_effective_jev_guard_mode(run_id),
+                            ),
+                            ended_at: Some(now_rfc.clone()),
+                            last_confirmed_at: now_rfc.clone(),
+                            updated_at: now_rfc,
+                        });
+                    }
+                    return (
+                        format!(
+                            "External subagent `{cli_display}` TIMED OUT (exit_code=unknown; NOT counted as succeeded). Preserved partial output:\n{partial_body}\nPartial artifact: {ev_str}"
+                        ),
+                        item,
+                    );
+                }
 
                 if succeeded_with_conclusion {
                     let unique_tag = cli_disp_id
@@ -2380,7 +2732,7 @@ where
         Some(h) if !h.trim().is_empty() => format!("{objective}\nSuggested starting probe: {h}"),
         _ => objective.to_string(),
     };
-    let (mut summary, sub_steps, ev_opt) = run_scoped_worker_subloop(
+    let (mut summary, sub_steps, ev_opt, sub_outcome) = run_scoped_worker_subloop(
         state,
         ws,
         store,
@@ -2406,10 +2758,18 @@ where
         id: format!("mw_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
         kind: format!("subagent:{preset_id}"),
         title: format!("{preset_label}: {}", truncate_preview(objective, 48)),
-        detail: format!("完成 {} 步取证", sub_steps.len()),
-        status: Some("done".to_string()),
+        detail: if sub_outcome.status == handler_core::ExecutionStatus::Succeeded {
+            format!("完成 {} 步取证", sub_steps.len())
+        } else {
+            format!(
+                "执行未完成 ({}) · {} 步",
+                sub_outcome.status.as_str(),
+                sub_steps.len()
+            )
+        },
+        status: Some(sub_outcome.status.step_status_str().to_string()),
         output_preview: Some(truncate_preview(&summary, 1800)),
-        exit_code: Some(0),
+        exit_code: sub_outcome.exit_code,
         verdict_status: None,
         evidence_path: ev_opt.clone(),
         elapsed_ms: Some(started.elapsed().as_millis() as u64),
@@ -2565,6 +2925,7 @@ where
                     &core_block_c,
                     &obj,
                     None,
+                    true,
                     &cancel_c,
                     task_started,
                     &mut swarm_tx,
@@ -2589,7 +2950,7 @@ where
 
             let (preset_id, preset_label, preset_guidance) =
                 resolve_preset_specialist(Some(&role), &obj);
-            let (mut summary, mut steps, mut ev) = run_scoped_worker_subloop(
+            let (mut summary, mut steps, mut ev, mut branch_outcome) = run_scoped_worker_subloop(
                 &st,
                 &ws_c,
                 &store_c,
@@ -2609,7 +2970,10 @@ where
             .await;
 
             // Watchdog fast crash recovery (< 5s restart with HandoffSummary) if worker returned error with 0 steps
-            if steps.is_empty() && summary.contains("error:") && !cancel_c.is_cancelled() {
+            if steps.is_empty()
+                && branch_outcome.status == handler_core::ExecutionStatus::Failed
+                && !cancel_c.is_cancelled()
+            {
                 let handoff = HandoffSummary {
                     previous_worker_id: worker_id.clone(),
                     task_id: run_c.clone(),
@@ -2645,6 +3009,7 @@ where
                 if retry.2.is_some() {
                     ev = retry.2;
                 }
+                branch_outcome = retry.3;
             }
 
             // Auto-materialize any `artifacts/...` or `scratch/...` path requested in the branch objective
@@ -2660,12 +3025,8 @@ where
                 summary,
                 steps.len(),
                 ev,
-                if cancel_c.is_cancelled() {
-                    "error".to_string()
-                } else {
-                    "done".to_string()
-                },
-                Some(if cancel_c.is_cancelled() { 1 } else { 0 }),
+                branch_outcome.status.step_status_str().to_string(),
+                branch_outcome.exit_code,
                 started.elapsed().as_millis() as u64,
             )
         });
@@ -2720,15 +3081,32 @@ where
     }
     ordered_results.sort_by_key(|r| r.0);
 
-    let mut aggregated = Vec::with_capacity(ordered_results.len());
+    // H-04: Honest breakdown of terminal statuses across all cluster branches (never hardcoded success count).
+    let statuses: Vec<handler_core::ExecutionStatus> = ordered_results
+        .iter()
+        .map(|r| {
+            handler_core::ExecutionStatus::parse(&r.8)
+                .unwrap_or(handler_core::ExecutionStatus::Unknown)
+        })
+        .collect();
+    let outcome_counts = handler_core::LaneOutcomeCounts::from_statuses(statuses.iter());
+
+    let mut aggregated = vec![format!(
+        "## 集群终态汇总（共 {} 路：{}）\n",
+        outcome_counts.total(),
+        outcome_counts.format_zh_summary()
+    )];
     let mut items = Vec::with_capacity(ordered_results.len());
     for (_, wid, preset_id, role, obj, summary, step_cnt, ev, st_str, exit_code, ms) in ordered_results {
+        let exit_disp = exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "未知".to_string());
         items.push(StepStreamItem {
             id: wid.clone(),
             kind: format!("subagent:{preset_id}"),
             title: format!("[{role}] {}", truncate_preview(&obj, 46)),
-            detail: format!("{step_cnt} 步 · {ms}ms"),
-            status: Some(st_str),
+            detail: format!("{st_str} · exit={exit_disp} · {step_cnt} 步 · {ms}ms"),
+            status: Some(st_str.clone()),
             output_preview: Some(truncate_preview(&summary, 1800)),
             exit_code,
             verdict_status: None,
@@ -2736,7 +3114,7 @@ where
             elapsed_ms: Some(ms),
         });
         aggregated.push(format!(
-            "### Worker `{wid}` ({role})\n- Objective: {obj}\n- Evidence: {}\n- Summary:\n{summary}\n",
+            "### Worker `{wid}` ({role}) [status={st_str}, exit_code={exit_disp}]\n- Objective: {obj}\n- Evidence: {}\n- Summary:\n{summary}\n",
             ev.as_deref().unwrap_or("none")
         ));
     }

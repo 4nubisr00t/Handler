@@ -3264,13 +3264,13 @@ export async function checkForUpdates(): Promise<UpdateCheckResultDto> {
   return {
     status: "up_to_date",
     skipped_offline: false,
-    current_version: "0.6.0",
-    latest_version: "0.6.0",
-    release_notes: "当前已是最新稳定版本 v0.6.0。",
+    current_version: "0.6.4",
+    latest_version: "0.6.4",
+    release_notes: "当前已是最新稳定版本 v0.6.4。",
     download_url: null,
     asset_name: null,
     html_url: "https://github.com/RockeyRoc/Handler/releases",
-    message: "已是最新版本 (v0.6.0)。",
+    message: "已是最新版本 (v0.6.4)。",
   };
 }
 
@@ -4533,6 +4533,30 @@ export async function mcpLibraryProbe(id: string): Promise<McpLibraryProbeResult
 export async function mcpLibraryDelete(id: string): Promise<McpBusStateDto> {
   if (isTauriRuntime()) {
     return invoke<McpBusStateDto>("mcp_library_delete", { id });
+  }
+  throw new Error("Tauri runtime required");
+}
+
+export async function mcpLibraryUpdate(
+  req: import("../types/handler").McpLibraryUpdateRequest,
+): Promise<McpBusStateDto> {
+  if (isTauriRuntime()) {
+    return invoke<McpBusStateDto>("mcp_library_update", { req });
+  }
+  throw new Error("Tauri runtime required");
+}
+
+export async function mcpLibrarySwitchDocker(
+  id: string,
+  useDocker: boolean,
+  pullImage = true,
+): Promise<McpBusStateDto> {
+  if (isTauriRuntime()) {
+    return invoke<McpBusStateDto>("mcp_library_switch_docker", {
+      id,
+      useDocker,
+      pullImage,
+    });
   }
   throw new Error("Tauri runtime required");
 }

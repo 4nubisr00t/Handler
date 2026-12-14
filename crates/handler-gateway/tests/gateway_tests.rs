@@ -375,13 +375,10 @@ fn routing_strategies_select_expected_member_order() {
                     model: "m-a".to_string(),
                     max_ctx: 128_000,
                     max_output_tokens: 4096,
-                    adapter: None,
-                    exec_env: None,
-                    max_concurrency: None,
                     specialties: vec!["web".to_string()],
                     quota_limit: Some(100),
-                    priority: None,
-                    api_key_ref: None,
+                    enabled: true,
+                    ..Default::default()
                 },
                 AgentMemberConfig {
                     kind: "native_llm".to_string(),
@@ -390,15 +387,13 @@ fn routing_strategies_select_expected_member_order() {
                     model: "m-b".to_string(),
                     max_ctx: 128_000,
                     max_output_tokens: 4096,
-                    adapter: None,
-                    exec_env: None,
-                    max_concurrency: None,
                     specialties: vec!["code_audit".to_string()],
                     quota_limit: Some(5000),
-                    priority: None,
-                    api_key_ref: None,
+                    enabled: true,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         },
     );
 
@@ -407,6 +402,7 @@ fn routing_strategies_select_expected_member_order() {
         AgentGroupConfig {
             strategy: "speed_first".to_string(),
             members: cfg.agent_groups["quota_pool"].members.clone(),
+            ..Default::default()
         },
     );
 
@@ -415,6 +411,7 @@ fn routing_strategies_select_expected_member_order() {
         AgentGroupConfig {
             strategy: "specialty_match".to_string(),
             members: cfg.agent_groups["quota_pool"].members.clone(),
+            ..Default::default()
         },
     );
 
@@ -503,13 +500,10 @@ async fn axum_gateway_429_failover_dpapi_privacy_masking_and_egress_lock() {
                     model: "claude-sonnet".to_string(),
                     max_ctx: 200_000,
                     max_output_tokens: 16_384,
-                    adapter: None,
-                    exec_env: None,
-                    max_concurrency: None,
                     specialties: vec!["web".to_string()],
                     quota_limit: Some(100_000),
-                    priority: None,
-                    api_key_ref: None,
+                    enabled: true,
+                    ..Default::default()
                 },
                 AgentMemberConfig {
                     kind: "native_llm".to_string(),
@@ -518,15 +512,13 @@ async fn axum_gateway_429_failover_dpapi_privacy_masking_and_egress_lock() {
                     model: "gpt-5".to_string(),
                     max_ctx: 200_000,
                     max_output_tokens: 16_384,
-                    adapter: None,
-                    exec_env: None,
-                    max_concurrency: None,
                     specialties: vec!["web".to_string()],
                     quota_limit: Some(100_000),
-                    priority: None,
-                    api_key_ref: None,
+                    enabled: true,
+                    ..Default::default()
                 },
             ],
+            ..Default::default()
         },
     );
     cfg.agent_groups.insert(
@@ -540,14 +532,10 @@ async fn axum_gateway_429_failover_dpapi_privacy_masking_and_egress_lock() {
                 model: "qwen3.8-flash-next-gyro-m".to_string(),
                 max_ctx: 262_144,
                 max_output_tokens: 32_768,
-                adapter: None,
-                exec_env: None,
-                max_concurrency: None,
-                specialties: vec![],
-                quota_limit: None,
-                priority: None,
-                api_key_ref: None,
+                enabled: true,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
 
@@ -699,14 +687,11 @@ async fn gateway_llm_client_integrates_with_composite_judge_router_and_masks_egr
                 model: "claude-opus".to_string(),
                 max_ctx: 200_000,
                 max_output_tokens: 16_384,
-                adapter: None,
-                exec_env: None,
-                max_concurrency: None,
-                specialties: vec![],
                 quota_limit: Some(1000),
-                priority: None,
-                api_key_ref: None,
+                enabled: true,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
 
@@ -794,14 +779,12 @@ fn v05_router_crud_ipv6_masking_and_hot_mask_config() {
             model: "qwen3.8-flash-next-gyro-m".to_string(),
             max_ctx: 262_144,
             max_output_tokens: 32_768,
-            adapter: None,
-            exec_env: None,
-            max_concurrency: None,
             specialties: vec!["web".to_string()],
             quota_limit: Some(1000),
-            priority: None,
-            api_key_ref: None,
+            enabled: true,
+            ..Default::default()
         }],
+        ..Default::default()
     };
     gw.router.upsert_group("v05_custom", &new_grp, &cfg.providers);
     let list1 = gw.router.list_group_telemetry();

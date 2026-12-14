@@ -367,7 +367,14 @@ pub(crate) fn bootstrap_default_config_in_dir(dir: &Path) -> anyhow::Result<Path
     fs::create_dir_all(dir)?;
     let cfg_path = dir.join("handler.toml");
     if !cfg_path.is_file() {
-        fs::write(&cfg_path, EMBEDDED_DEFAULT_CONFIG)?;
+        let content = match toml::from_str::<GlobalConfig>(EMBEDDED_DEFAULT_CONFIG) {
+            Ok(mut cfg) => {
+                let _ = handler_core::migrate_legacy_route_groups_v065(&mut cfg);
+                toml::to_string_pretty(&cfg).unwrap_or_else(|_| EMBEDDED_DEFAULT_CONFIG.to_string())
+            }
+            Err(_) => EMBEDDED_DEFAULT_CONFIG.to_string(),
+        };
+        fs::write(&cfg_path, content)?;
     }
     let _ = ensure_embedded_prompts(&dir.join("prompts"));
     let _ = ensure_embedded_builtin_skills(&dir.join("skills"));
@@ -392,7 +399,15 @@ impl DesktopState {
         }
         let skills_dir = base_dir.join("skills");
 
-        let cfg = GlobalConfig::load(&config_path)?;
+        let mut cfg = GlobalConfig::load(&config_path)?;
+        // v0.6.5 idempotent route group migration: prune legacy 7 hardware/preset groups,
+        // create `legion` / `judge` / `local`, and preserve all user custom groups.
+        let migrated = handler_core::migrate_legacy_route_groups_v065(&mut cfg);
+        if migrated && !config_path.join("../Cargo.toml").exists() {
+            if let Ok(raw) = toml::to_string_pretty(&cfg) {
+                let _ = fs::write(&config_path, raw);
+            }
+        }
         let brain_db_path = cfg.brain_db_path();
         let user_skills_dir = cfg.user_skills_dir();
         let _ = fs::create_dir_all(cfg.workspace_root_path());
@@ -846,6 +861,8 @@ impl DesktopState {
             started_at: now,
             finished_at: None,
             elapsed_ms: 0,
+            last_confirmed_at: Some(chrono::Utc::now().to_rfc3339()),
+            termination_reason: None,
         };
         {
             let mut guard = lock_or_recover(&self.run_background_tasks);
@@ -891,12 +908,17 @@ impl DesktopState {
         elapsed_ms: u64,
     ) {
         let mut changed = false;
+        let now_rfc = chrono::Utc::now().to_rfc3339();
+        let now_ts = chrono::Utc::now().timestamp();
         {
             let mut guard = lock_or_recover(&self.run_background_tasks);
             if let Some(list) = guard.get_mut(run_id) {
                 if let Some(entry) = list.iter_mut().find(|e| e.dto.id == task_id) {
                     if entry.dto.status == "stopped" && status != "stopped" {
-                        // Preserve explicit user cancellation status
+                        // Preserve confirmed stop state
+                    } else if entry.dto.status == "stopping" && status == "completed" {
+                        // Confirmed exit after stop request -> `stopped`
+                        entry.dto.status = "stopped".to_string();
                     } else {
                         entry.dto.status = status.to_string();
                     }
@@ -904,7 +926,53 @@ impl DesktopState {
                     if !preview.trim().is_empty() {
                         entry.dto.output_preview = preview.chars().take(1200).collect();
                     }
-                    entry.dto.finished_at = Some(chrono::Utc::now().timestamp());
+                    // H-06: `finished_at` is ONLY populated once real termination is confirmed (`stopped`/`completed`/`failed`/`timed_out`),
+                    // NEVER while `stopping` or when receipt was lost (`unknown`).
+                    if matches!(
+                        entry.dto.status.as_str(),
+                        "stopped" | "completed" | "failed" | "timed_out" | "cancelled"
+                    ) {
+                        entry.dto.finished_at = Some(now_ts);
+                    } else {
+                        entry.dto.finished_at = None;
+                    }
+                    entry.dto.last_confirmed_at = Some(now_rfc.clone());
+                    entry.dto.elapsed_ms = elapsed_ms;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.emit_background_tasks_updated(run_id);
+        }
+    }
+
+    /// Confirms background task termination using a real `ProcessTerminationRecord` (`H-06`).
+    pub fn confirm_background_task_terminated(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        rec: &handler_core::ProcessTerminationRecord,
+        preview: &str,
+        elapsed_ms: u64,
+    ) {
+        let mut changed = false;
+        {
+            let mut guard = lock_or_recover(&self.run_background_tasks);
+            if let Some(list) = guard.get_mut(run_id) {
+                if let Some(entry) = list.iter_mut().find(|e| e.dto.id == task_id) {
+                    entry.dto.status = rec.state.as_str().to_string();
+                    entry.dto.exit_code = rec.exit_code;
+                    entry.dto.last_confirmed_at = Some(rec.last_confirmed_at.clone());
+                    entry.dto.termination_reason = rec.termination_reason.clone();
+                    if rec.state == handler_core::ProcessLifecycleState::Stopped {
+                        entry.dto.finished_at = Some(chrono::Utc::now().timestamp());
+                    } else {
+                        entry.dto.finished_at = None;
+                    }
+                    if !preview.trim().is_empty() {
+                        entry.dto.output_preview = preview.chars().take(1200).collect();
+                    }
                     entry.dto.elapsed_ms = elapsed_ms;
                     changed = true;
                 }
@@ -942,25 +1010,35 @@ impl DesktopState {
         Ok(preview)
     }
 
+    /// Idempotently requests background task termination (`H-06`):
+    /// - Transitions `running` -> `stopping` immediately (NEVER writes `stopped` or `finished_at` until real OS exit confirmation!).
+    /// - Re-clicking Stop while already `stopping` is strictly idempotent (reuses the same cancellation token without writing conflicting records).
     pub fn cancel_background_task(&self, task_id: &str) -> anyhow::Result<()> {
         let target_run = {
             let mut guard = lock_or_recover(&self.run_background_tasks);
-            let mut hit_run: Option<String> = None;
+            let mut hit_run: Option<(String, bool)> = None;
             for (rid, list) in guard.iter_mut() {
                 if let Some(entry) = list.iter_mut().find(|e| e.dto.id == task_id) {
-                    entry.cancel.cancel();
-                    if entry.dto.status == "running" {
-                        entry.dto.status = "stopped".to_string();
-                        entry.dto.finished_at = Some(chrono::Utc::now().timestamp());
-                    }
-                    hit_run = Some(rid.clone());
+                    let transitioned = if entry.dto.status == "running" {
+                        entry.cancel.cancel();
+                        entry.dto.status = "stopping".to_string();
+                        entry.dto.termination_reason = Some("stop_requested_by_user".to_string());
+                        entry.dto.finished_at = None;
+                        true
+                    } else {
+                        // Already stopping / stopped / unknown / completed -> idempotent no-op
+                        false
+                    };
+                    hit_run = Some((rid.clone(), transitioned));
                     break;
                 }
             }
             hit_run
         };
-        if let Some(rid) = target_run {
-            self.emit_background_tasks_updated(&rid);
+        if let Some((rid, transitioned)) = target_run {
+            if transitioned {
+                self.emit_background_tasks_updated(&rid);
+            }
             Ok(())
         } else {
             anyhow::bail!("未找到后台任务 `{task_id}`")
@@ -1031,43 +1109,220 @@ impl DesktopState {
             if host_owned.starts_with("wsl_") && host_owned != "wsl_kali" {
                 req_cfg.wsl_distro = host_owned.trim_start_matches("wsl_").to_string();
             }
-            let exec_fut = async {
-                let backend = select_backend(&req_cfg)?;
-                let req = ExecutionRequest {
-                    run_id: run_id_owned.clone(),
-                    action_id: task_id_owned.clone(),
-                    command: cmd_owned.clone(),
-                    scratch_dir: ws_clone.scratch_dir(),
-                    artifacts_dir: ws_clone.run_artifacts_dir(&run_id_owned),
-                    timeout_secs: eff_timeout,
-                    max_inline_bytes: 64 * 1024,
+            // Spawn child directly with process-group isolation so cancellation performs REAL OS
+            // process-tree teardown & exit confirmation (`H-06`).
+            let is_wsl_target = cfg!(windows) && host_owned != "host_local";
+            let workdir = ws_clone.scratch_dir();
+            let _ = fs::create_dir_all(&workdir);
+            let script = if is_wsl_target {
+                let raw_dir = workdir.to_string_lossy().replace('\\', "/");
+                let wsl_path = if let Some(rest) = raw_dir
+                    .strip_prefix("//wsl.localhost/")
+                    .or_else(|| raw_dir.strip_prefix("//wsl$/"))
+                {
+                    rest.find('/').map(|i| rest[i..].to_string()).unwrap_or(raw_dir)
+                } else {
+                    let b = raw_dir.as_bytes();
+                    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+                        format!("/mnt/{}{}", (b[0] as char).to_ascii_lowercase(), &raw_dir[2..])
+                    } else {
+                        raw_dir
+                    }
                 };
-                backend.execute(&req).await
+                let wsl_dir = wsl_path.replace('\'', "'\\''");
+                let combined = format!("cd '{wsl_dir}' 2>/dev/null || true\n{cmd_owned}");
+                handler_runner::build_stdin_script(&combined, req_cfg.wsl_proxy_inherit)
+            } else if cfg!(windows) {
+                format!("{cmd_owned}\n")
+            } else {
+                let dir_s = workdir.to_string_lossy().replace('\'', "'\\''");
+                let combined = format!("cd '{dir_s}' 2>/dev/null || true\n{cmd_owned}");
+                handler_runner::build_stdin_script(&combined, false)
             };
-            tokio::select! {
-                _ = cancel.cancelled() => {
+            let mut cmd = if is_wsl_target {
+                let distro = if req_cfg.wsl_distro.trim().is_empty() {
+                    "kali-linux"
+                } else {
+                    req_cfg.wsl_distro.trim()
+                };
+                let mut c = handler_runner::hidden_command("wsl.exe");
+                c.args(["-d", distro, "--", "bash", "-s"]);
+                c
+            } else if cfg!(windows) {
+                let mut c = handler_runner::hidden_command("powershell.exe");
+                c.args(["-NoProfile", "-Command", "-"]);
+                c.current_dir(&workdir);
+                c
+            } else {
+                let mut c = handler_runner::hidden_command("bash");
+                c.args(["-s"]);
+                c.current_dir(&workdir);
+                c
+            };
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            handler_runner::configure_isolated_process_group(&mut cmd);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = format!("启动后台进程失败: {err}");
+                    let _ = fs::write(&log_path, format!("$ {cmd_owned}\n\n{msg}\n"));
+                    st.finish_background_task(
+                        &run_id_owned,
+                        &task_id_owned,
+                        "failed",
+                        None,
+                        &msg,
+                        started.elapsed().as_millis() as u64,
+                    );
+                    return;
+                }
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(script.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+            let stdout_buf = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+            let stderr_buf = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+            let out_task = child.stdout.take().map(|mut p| {
+                let buf = std::sync::Arc::clone(&stdout_buf);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut tmp = [0u8; 4096];
+                    while let Ok(n) = p.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let mut g = buf.lock().await;
+                        if g.len() < 512 * 1024 {
+                            g.extend_from_slice(&tmp[..n]);
+                        }
+                    }
+                })
+            });
+            let err_task = child.stderr.take().map(|mut p| {
+                let buf = std::sync::Arc::clone(&stderr_buf);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut tmp = [0u8; 4096];
+                    while let Ok(n) = p.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let mut g = buf.lock().await;
+                        if g.len() < 256 * 1024 {
+                            g.extend_from_slice(&tmp[..n]);
+                        }
+                    }
+                })
+            });
+
+            enum BgOutcome {
+                Exited(std::io::Result<std::process::ExitStatus>),
+                Cancelled,
+                TimedOut,
+            }
+
+            let wait_outcome = tokio::select! {
+                _ = cancel.cancelled() => BgOutcome::Cancelled,
+                res = tokio::time::timeout(std::time::Duration::from_secs(eff_timeout), child.wait()) => {
+                    match res {
+                        Ok(wait_res) => BgOutcome::Exited(wait_res),
+                        Err(_) => BgOutcome::TimedOut,
+                    }
+                }
+            };
+
+            match wait_outcome {
+                BgOutcome::Cancelled => {
+                    let term = handler_runner::terminate_process_tree_confirmed(
+                        &mut child,
+                        handler_runner::DEFAULT_STOP_GRACE_SECS,
+                        "user_cancelled_background_task",
+                    )
+                    .await;
+                    if let Some(h) = out_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), h).await;
+                    }
+                    if let Some(h) = err_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), h).await;
+                    }
+                    let partial = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
                     let _ = fs::OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(&log_path)
-                        .and_then(|mut f| std::io::Write::write_all(&mut f, b"\n[Stopped by user]\n"));
-                    st.finish_background_task(
+                        .and_then(|mut f| {
+                            use std::io::Write;
+                            write!(f, "\n{partial}\n[Termination state: {}]\n", term.state.as_str())
+                        });
+                    let preview = if partial.trim().is_empty() {
+                        format!("[Termination state: {}]", term.state.as_str())
+                    } else {
+                        partial
+                    };
+                    st.confirm_background_task_terminated(
                         &run_id_owned,
                         &task_id_owned,
-                        "stopped",
-                        None,
-                        "[Stopped by user]",
+                        &term,
+                        &preview,
                         started.elapsed().as_millis() as u64,
                     );
                 }
-                res = exec_fut => {
+                BgOutcome::TimedOut => {
+                    let _term = handler_runner::terminate_process_tree_confirmed(
+                        &mut child,
+                        handler_runner::DEFAULT_STOP_GRACE_SECS,
+                        "background_task_timeout",
+                    )
+                    .await;
+                    if let Some(h) = out_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), h).await;
+                    }
+                    if let Some(h) = err_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), h).await;
+                    }
+                    let stdout = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
+                    let stderr = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                    let full_text = if stderr.trim().is_empty() {
+                        stdout
+                    } else {
+                        format!("{stdout}\n{stderr}")
+                    };
+                    let _ = fs::write(
+                        &log_path,
+                        format!("$ {cmd_owned}\n\n[Timed out after {eff_timeout}s]\n{full_text}"),
+                    );
+                    st.finish_background_task(
+                        &run_id_owned,
+                        &task_id_owned,
+                        "timed_out",
+                        None,
+                        &full_text,
+                        started.elapsed().as_millis() as u64,
+                    );
+                }
+                BgOutcome::Exited(res) => {
+                    if let Some(h) = out_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                    }
+                    if let Some(h) = err_task {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), h).await;
+                    }
                     let elapsed = started.elapsed().as_millis() as u64;
                     match res {
-                        Ok(out) => {
-                            let full_text = if let Some(ref sp) = out.artifact_path {
-                                fs::read_to_string(sp).unwrap_or_else(|_| out.inline_stdout_stderr.clone())
+                        Ok(exit_st) => {
+                            let stdout = String::from_utf8_lossy(&stdout_buf.lock().await).to_string();
+                            let stderr = String::from_utf8_lossy(&stderr_buf.lock().await).to_string();
+                            let full_text = if stderr.trim().is_empty() {
+                                stdout
+                            } else if stdout.trim().is_empty() {
+                                stderr
                             } else {
-                                out.inline_stdout_stderr.clone()
+                                format!("{stdout}\n{stderr}")
                             };
                             let _ = fs::write(&log_path, format!("$ {cmd_owned}\n\n{full_text}"));
                             let tail: String = {
@@ -1078,9 +1333,7 @@ impl DesktopState {
                                     full_text.clone()
                                 }
                             };
-                            let status = if out.timed_out {
-                                "failed"
-                            } else if out.exit_code == Some(0) {
+                            let status = if exit_st.code() == Some(0) {
                                 "completed"
                             } else {
                                 "failed"
@@ -1089,7 +1342,7 @@ impl DesktopState {
                                 &run_id_owned,
                                 &task_id_owned,
                                 status,
-                                out.exit_code,
+                                exit_st.code(),
                                 &tail,
                                 elapsed,
                             );
@@ -1101,7 +1354,7 @@ impl DesktopState {
                                 &run_id_owned,
                                 &task_id_owned,
                                 "failed",
-                                Some(1),
+                                None,
                                 &msg,
                                 elapsed,
                             );

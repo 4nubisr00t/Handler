@@ -1,5 +1,41 @@
 # Changelog
 
+## [v0.6.5] - 2026-12-14
+
+### Architecture & Reliability Defect Zeroing (`H-01` – `H-08`)
+- **H-07 Permission Ceiling & Subprocess Env Allowlist (`handler-core`, `handler-gateway`, `state/settings.rs`, `state/arsenal.rs`)**:
+  - Enforced unified `PermissionCeiling` (`read_only < request_review < jev_auto < turbo`) across all tool, MCP, and external CLI execution paths with workspace path boundary checks.
+  - Fixed `request_tool_permission` fail-closed behavior: missing approval UI handle returns `Denied(ApprovalUiUnavailable)` instead of silently approving.
+  - Removed hardcoded permission-bypass and sandbox-disable flags from external CLI launches outside `Turbo`; applied strict `cmd.env_clear()` + allowlisted environment variables (`PATH`, `HOME`/`USERPROFILE`, `TEMP`, `LANG`, `HANDLER_*`) in both `worker_launcher.rs` and `arsenal.rs`.
+- **H-06 Process-Tree Real Exit Confirmation (`handler-runner/src/process.rs`, `state/mod.rs`, `BackgroundTasksDrawer.tsx`)**:
+  - Implemented 4-state lifecycle (`Running -> Stopping -> Stopped | Unknown`), Windows `JobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) / Unix `setsid` process-group isolation, idempotent stop handling, and confirmed `child.wait()` exit receipt before recording `stopped` + `ended_at` (or explicit `unknown` + `last_confirmed_at` on receipt loss).
+- **H-04 Honest Terminal Outcomes (`LaneOutcome`) (`handler-core`, `handler-store`, `agent_modes.rs`, `RightDrawer.tsx`)**:
+  - Introduced `LaneOutcome` (`Succeeded | Failed | TimedOut | Cancelled | Unknown`) with `exit_code: Option<i32>` (`None` rendered as `未知`, never fabricated as `0`), preserving `partial_output` on CLI timeouts without counting them as succeeded, and eliminating fake `done / 0` overrides on Observer model API errors.
+- **H-05 Hash-Bound Independent JEV Verification (`handler-core`, `handler-store`, `agent.rs`, `agent_modes.rs`, `RightDrawer.tsx`)**:
+  - Replaced uncalibrated `0.95` confidence / non-empty-path shortcuts with 4-state `VerificationState` (`Reported` / `ArtifactReadable` / `JevVerified` / `NeedsReverify`) bound to live file SHA-256 and `jev_verdict_id` (plus `jev_verdict_history` archiving on hash drift).
+- **H-01 Unified Dual-End Orchestrator & Codex 6 Primitives (`handler-swarm/src/orchestrator.rs`, `handler-cli`, `async_lanes.rs`, `agent.rs`)**:
+  - Built `UnifiedSwarmOrchestrator` with `TauriEventSink` and `CliEventSink` for 100% Desktop/CLI behavioral parity.
+  - Added Codex-grade collaboration primitives (`spawn_agent`, `send_message`, `followup_task`, `wait_agent`, `interrupt_agent`, `list_agents`, `close_agent`) and explicit `fork_turns = all | none` context policy (hard-locked to `none` for Observer, reviewers, and JEV adjudication to prevent confirmation bias).
+- **H-08 Atomic Verified Backup & Conflict-Aware MCP Restore (`agent_wiring.rs`, `state/mcp_bus.rs`, `McpBusPanel.tsx`)**:
+  - Added `0600` protected backups with read-back SHA-256 verification before mutating external CLI configs, plus SHA-256 conflict detection during restore reporting `restored / conflicts / failed` while preserving both files on user mid-flight edits.
+- **H-02 Four-Dimension External Agent Capability Matrix (`handler-core`, `handler-store`, `state/arsenal.rs`, `ArsenalView.tsx`)**:
+  - Exposed independent `installed (+version)` / `routed` / `authenticated` / `verified` dimensions bound to `cli_version` and `session_profile`, marking ephemeral sessions (`codex`, `grok`) as non-resumable and invalidating cached `verified` state upon CLI version upgrades.
+- **H-03 Responses API Fidelity & Tri-State Telemetry (`handler-gateway/src/responses_bridge.rs`)**:
+  - Rejected unsupported non-text/built-in-tool inputs with `400 UnsupportedInput` (or explicit `X-Handler-Degraded` header when opted in), marked buffered SSE streams with `buffered: true` separating keepalive packets from real `ttft_ms`, and introduced tri-state `TelemetryMetric` (`Unavailable | MeasuredZero | Value(u64)`).
+
+### Platform & Efficiency Upgrades (≥10% Measured Improvement vs v0.6.4)
+- **Unified Host Context & 15-Tool Native Rust `kali-mcp` (`handler-mcp/src/kali_server.rs`, `v064_registry.rs`, `state/arsenal.rs`)**:
+  - Expanded native Rust `kali-mcp` from 7 to 15 structured tools (`kali_host_exec`, `kali_web_fingerprint`, `kali_dir_fuzz`, `kali_sqli_three_gate`, `kali_jwt_cookie_audit`, `kali_http_raw_replay`, `kali_port_service_scan`, `kali_hash_identify_crack`, `kali_binary_triage`, `kali_disasm_symbols`, `kali_gdb_batch_probe`, `kali_python_poc_run`, `kali_artifact_extract`, `kali_net_diag`, `kali_env_capabilities`) over pure-LF `bash -s` stdin pipe with `HostExecContext` & `PermissionCeiling`.
+  - Added dual-path WSL-native-first / Windows `HostCommandWrapper` fallback for Cluster external CLIs.
+- **Cluster-Only External CLI Gate & MCP-Zero Role Profiles (`handler-gateway/src/server.rs`, `state/mcp_bus.rs`, `agent.rs`, `Composer.tsx`)**:
+  - Restricted external CLI subagents exclusively to Cluster (`Swarm`) mode across tool schemas, backend dispatch (`EXTERNAL_AGENT_CLUSTER_ONLY`), and Composer UI.
+  - Added `/mcp?profile=<role>` role views (`web`, `re`, `ai_sec`, `osint`, `cluster_ext`, 10–15 tools) and `mcp_discover_tools(query, server_hint)` respecting `PermissionCeiling`.
+- **Route Group Manager Refactor (`legion` / `judge` / `local`) & Strict Subagent Route Inheritance (`handler-core/src/config.rs`, `handler-gateway/src/router.rs`, `agent.rs`, `SettingsView.tsx`)**:
+  - Consolidated legacy 7 hardware presets via idempotent v0.6.5 migration into 3 built-in core groups (`legion` with `delegent_tiered` `Commander`/`Soldier` split, `judge`, `local`) while preserving all custom groups, adding one-click role swap and reset-to-default UI.
+  - Enforced strict subagent route inheritance (`ResolvedLlmTarget::route_group` + `resolve_subagent_llm_target`): when a direct `<provider>/<model>` is chosen as the main model with subagent set to `跟随主路由`, subagents strictly follow that main model and never silently jump to `legion` / `strata_local`; the `Soldier` slot activates only when a Handler routing group (`auto/<group>`) is selected, and explicit subagent model/group pins are honored across all delegation/swarm lanes.
+- **Refined System Prompt, Docker Offline Guard & `handler-bench` (`prompts/master_system.md`, `crates/handler-bench/`, `docs/BENCHMARK_v0.6.5.md`)**:
+  - Updated Master System Prompt with dual-coordinate citations and 3-state tool return semantics; added `DOCKER_DAEMON_OFFLINE` guard with one-click native fallback; added offline `handler-bench` suite (`T01`–`T11` + 5 deterministic micro-benchmarks).
+
 ## [v0.6.1] - 2026-12-11
 
 ### Added & Fixed

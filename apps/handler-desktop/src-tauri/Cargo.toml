@@ -2,7 +2,7 @@
 
 [package]
 name = "handler-desktop"
-version = "0.6.4"
+version = "0.6.5"
 description = "Handler"
 edition = "2021"
 license = "Apache-2.0"

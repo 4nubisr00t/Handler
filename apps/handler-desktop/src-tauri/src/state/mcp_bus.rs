@@ -9,8 +9,9 @@ use chrono::Utc;
 use handler_core::McpServerConfig;
 use handler_gateway::McpRouterDelegate;
 use handler_mcp::{
-    validate_sse_endpoint_origin, BuiltinMcpServer, DockerMcpServer, KnowledgeBaseMcpServer,
-    McpHub, GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+    resolve_docker_binary, validate_sse_endpoint_origin, AigMcpServer, BuiltinMcpServer,
+    CloudAuditMcpServer, DockerMcpServer, JadxMcpServer, KnowledgeBaseMcpServer, McpHub,
+    OsintMcpServer, SemgrepMcpServer, TrivyMcpServer, GLOBAL_MCP_CAPTURE_GUARD_BYTES,
 };
 use handler_store::{GraphStore, McpCallLogRecord, McpCallStatsRecord, McpServerV2Record};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,8 @@ pub struct McpRouterDiskState {
     pub mode: String, // "global_write" | "single_process"
     #[serde(default)]
     pub wired_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restore_report: Option<crate::agent_wiring::McpRestoreReport>,
 }
 
 fn default_router_mode() -> String {
@@ -39,6 +42,7 @@ impl Default for McpRouterDiskState {
             enabled: false,
             mode: default_router_mode(),
             wired_agents: Vec::new(),
+            last_restore_report: None,
         }
     }
 }
@@ -68,7 +72,33 @@ pub struct McpLibraryItemDto {
     pub last_tool_count: usize,
     pub tools: Vec<String>,
     pub summary_hint: String,
+    pub notes: String,
+    pub startup_timeout_secs: i64,
+    pub docker_image: Option<String>,
+    pub runtime_mode: String, // "native" | "docker"
     pub docker_env: Option<DockerEnvProbeDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpLibraryUpdateRequest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub notes: String,
+    pub transport: String, // "stdio" | "http" | "sse" | "builtin_rust"
+    pub command_or_url: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub startup_timeout_secs: Option<i64>,
+    #[serde(default)]
+    pub host_app_path: Option<String>,
+    #[serde(default)]
+    pub docker_image: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +115,7 @@ pub struct McpDiscoverItemDto {
     pub args: Vec<String>,
     pub download_url: String,
     pub host_hint: String,
+    pub docker_image: Option<String>,
     pub installed: bool,
 }
 
@@ -123,6 +154,8 @@ pub struct McpBusStateDto {
     pub discover: Vec<McpDiscoverItemDto>,
     pub call_stats_7d: Vec<McpCallStatsRecord>,
     pub recent_logs: Vec<McpCallLogRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_restore_report: Option<crate::agent_wiring::McpRestoreReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +183,8 @@ struct DiscoverSpec {
     requires_host_app: bool,
     download_url: &'static str,
     host_hint: &'static str,
+    docker_image: Option<&'static str>,
+    docker_extra_args: &'static [&'static str],
 }
 
 fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
@@ -159,9 +194,9 @@ fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
             name: "kali-mcp",
             author: "Handler Official",
             direction: "综合渗透",
-            connection_badge: "wsl-stdio / builtin",
+            connection_badge: "builtin_rust / WSL",
             dependency_badge: "需 WSL",
-            description: "综合渗透工具总线，统一封装 Nmap、HTTP 探针、指纹识别与目录探测（依赖 WSL Kali，无 WSL 可用容器替代）。",
+            description: "Handler 唯一默认 Rust 原生 Kali 15 工具总线（Web 指纹/目录/三门限差分/JWT/HTTP 复现/Nmap/二进制分诊/反汇编/GDB/PoC/取证/网络诊断），统一绑定 HostExecContext 与 PermissionCeiling。",
             transport: "builtin_rust",
             command_or_url: "builtin://kali_mcp",
             args: &[],
@@ -169,118 +204,134 @@ fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
             requires_host_app: false,
             download_url: "https://learn.microsoft.com/windows/wsl/install",
             host_hint: "WSL2 kali-linux 发行版",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "cyberchef-mcp",
             name: "cyberchef-mcp",
-            author: "Handler Official",
+            author: "Handler Official / GCHQ",
             direction: "编码与密码",
             connection_badge: "builtin_rust / docker可选",
             dependency_badge: "独立运行",
-            description: "默认一键启用 Handler 原生 Rust 版（零 Docker 依赖，毫秒级编码/解码/哈希/JWT 分析）；可选切换 Docker 全量 300+ 操作版。",
+            description: "默认启用 Handler 原生 Rust 版（零依赖，毫秒级 Magic/Bake/JWT/Hash）；支持一键切换 Docker 全量版 CyberChef MCP v4（23 项完整配方工具）。",
             transport: "builtin_rust",
             command_or_url: "builtin://cyberchef",
             args: &[],
             required_runtime: &[],
             requires_host_app: false,
             download_url: "https://github.com/gchq/CyberChef",
-            host_hint: "内置 Rust 零依赖引擎",
+            host_hint: "内置 Rust 零依赖引擎（可选 Docker cyberchef-mcp_v4）",
+            docker_image: Some("ghcr.io/doublegate/cyberchef-mcp_v4:latest"),
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "osint-mcp-server",
             name: "osint-mcp-server",
-            author: "OSINT Community",
+            author: "Handler Official / OSINT",
             direction: "资产与 OSINT",
-            connection_badge: "npx / stdio",
+            connection_badge: "builtin_rust",
             dependency_badge: "独立运行",
-            description: "集成 Shodan、VirusTotal、Censys 与被动 DNS 查询，面向外网暴露面测绘与威胁情报聚合。",
-            transport: "stdio",
-            command_or_url: "npx",
-            args: &["-y", "osint-mcp-server"],
-            required_runtime: &["npx"],
+            description: "零依赖原生 Rust 情报侦察服务，提供 DNS 解析、HTTP 指纹与安全头审计、robots/sitemap 探测、RDAP/WHOIS 与 crt.sh 子域名枚举。",
+            transport: "builtin_rust",
+            command_or_url: "builtin://osint",
+            args: &[],
+            required_runtime: &[],
             requires_host_app: false,
-            download_url: "https://nodejs.org/",
-            host_hint: "Node.js / npx 运行时",
+            download_url: "https://crt.sh/",
+            host_hint: "Handler 原生 Rust 引擎（零外部运行时依赖）",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "playwright-mcp",
             name: "playwright-mcp",
             author: "Microsoft / Playwright",
             direction: "Web 动态审计",
-            connection_badge: "npx / stdio",
+            connection_badge: "docker可选 / npx",
             dependency_badge: "独立运行",
-            description: "无头浏览器自动化与 DOM/SPA 动态渲染审计，自动复用本机 Chrome/Edge 或按需拉取浏览器内核。",
+            description: "微软官方无头浏览器自动化与 DOM/SPA 动态渲染审计（25 项完整浏览器工具），支持 Docker 容器秒连或本机 npx 启动。",
             transport: "stdio",
             command_or_url: "npx",
             args: &["-y", "@playwright/mcp@latest"],
             required_runtime: &["npx"],
             requires_host_app: false,
             download_url: "https://github.com/microsoft/playwright-mcp",
-            host_hint: "Node.js / npx 运行时",
+            host_hint: "Docker (mcr.microsoft.com/playwright/mcp) 或 Node.js npx",
+            docker_image: Some("mcr.microsoft.com/playwright/mcp:latest"),
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "semgrep-mcp",
             name: "semgrep-mcp",
-            author: "Semgrep Inc.",
+            author: "Semgrep Inc. / Handler",
             direction: "白盒代码审计",
-            connection_badge: "uvx / stdio",
+            connection_badge: "builtin_rust / docker可选",
             dependency_badge: "独立运行",
-            description: "多语言静态代码安全规则扫描（SAST），通过 uvx 独立拉取并连带安装 Semgrep 引擎。",
-            transport: "stdio",
-            command_or_url: "uvx",
-            args: &["semgrep-mcp"],
-            required_runtime: &["uvx"],
+            description: "多语言静态代码安全规则扫描（SAST），优先调用本机/WSL Semgrep CLI 并内置 OWASP Top 10 离线引擎，支持一键切换官方 Docker 版。",
+            transport: "builtin_rust",
+            command_or_url: "builtin://semgrep",
+            args: &[],
+            required_runtime: &[],
             requires_host_app: false,
             download_url: "https://github.com/semgrep/mcp",
-            host_hint: "uv / uvx 运行时",
+            host_hint: "内置 OWASP SAST + 本地 Semgrep CLI / Docker 可选",
+            docker_image: Some("semgrep/semgrep:latest"),
+            docker_extra_args: &["semgrep", "mcp"],
         },
         DiscoverSpec {
             id: "trivy-mcp",
             name: "trivy-mcp",
-            author: "Aqua Security",
+            author: "Aqua Security / Handler",
             direction: "容器与供应链",
-            connection_badge: "stdio",
+            connection_badge: "builtin_rust / WSL",
             dependency_badge: "独立运行",
-            description: "镜像、依赖清单、IaC 与仓库密钥漏洞扫描，采用 Trivy 单二进制本体，免 Docker 即可运行。",
-            transport: "stdio",
-            command_or_url: "trivy",
-            args: &["mcp"],
+            description: "直接桥接本机或 WSL2 Kali 中的 Trivy 二进制执行目录依赖漏洞、容器镜像 CVE 与 IaC 误配置扫描。",
+            transport: "builtin_rust",
+            command_or_url: "builtin://trivy",
+            args: &[],
             required_runtime: &[],
-            requires_host_app: true,
+            requires_host_app: false,
             download_url: "https://github.com/aquasecurity/trivy/releases",
-            host_hint: "trivy 单二进制可执行文件",
+            host_hint: "本机或 WSL2 Kali trivy 二进制",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "aig-mcp-scan",
             name: "aig-mcp-scan",
             author: "Tencent Zhuque Lab (A.I.G)",
             direction: "AI 与 MCP 安全",
-            connection_badge: "uvx / stdio / docker可选",
+            connection_badge: "builtin_rust",
             dependency_badge: "独立运行",
-            description: "参考腾讯朱雀 A.I.G 的 MCP/Skill 意图一致性扫描与 AI 基础设施评估工具，默认免 Docker 走独立 uvx 模式。",
-            transport: "stdio",
-            command_or_url: "uvx",
-            args: &["aig-mcp-scan"],
-            required_runtime: &["uvx"],
+            description: "参考腾讯朱雀 A.I.G 方法论，内置 MCP 配置投毒审计、SKILL.md 意图一致性检查、提示词注入检测、AI 基础设施端口探测与密钥泄露扫描。",
+            transport: "builtin_rust",
+            command_or_url: "builtin://aig",
+            args: &[],
+            required_runtime: &[],
             requires_host_app: false,
             download_url: "https://github.com/Tencent/AI-Infra-Guard",
-            host_hint: "uv / uvx 运行时（完整 Web 平台可选 Docker）",
+            host_hint: "Handler 原生 Rust A.I.G 引擎（零外部依赖）",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "cloud-audit-mcp",
             name: "cloud-audit-mcp",
-            author: "CloudSec Community",
+            author: "Handler Official / CloudSec",
             direction: "云原生与 K8s",
-            connection_badge: "npx / stdio",
+            connection_badge: "builtin_rust",
             dependency_badge: "独立运行",
-            description: "覆盖 AWS、Azure、GCP 与 Kubernetes RBAC/网络策略的只读合规与风险审计。",
-            transport: "stdio",
-            command_or_url: "npx",
-            args: &["-y", "cloud-audit-mcp"],
-            required_runtime: &["npx"],
+            description: "覆盖 Kubernetes Pod/RBAC 清单审计、Dockerfile/Terraform IaC 误配置扫描、本机 Docker 运行时安全基线与云凭证泄露排查。",
+            transport: "builtin_rust",
+            command_or_url: "builtin://cloud_audit",
+            args: &[],
+            required_runtime: &[],
             requires_host_app: false,
-            download_url: "https://nodejs.org/",
-            host_hint: "Node.js / npx 运行时",
+            download_url: "https://kubernetes.io/docs/concepts/security/",
+            host_hint: "Handler 原生 Rust 云安全引擎",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "rea-mcp",
@@ -296,14 +347,16 @@ fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
             required_runtime: &["node"],
             requires_host_app: true,
             download_url: "https://github.com/search?q=rea-mcp",
-            host_hint: "本地 REA 安装目录（含 dist/index.js）",
+            host_hint: "本地 REA 安装目录（含 rea.mjs 或 dist/index.js）",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "re-mcp",
             name: "re-mcp (IDA Pro / Ghidra)",
             author: "RE-MCP Community",
             direction: "二进制反编译",
-            connection_badge: "uvx / stdio",
+            connection_badge: "python / stdio",
             dependency_badge: "需本地本体",
             description: "桥接本地 IDA Pro 9+ 或 Ghidra 12+ 反编译引擎，支持交叉引用、符号重命名与伪代码读取。",
             transport: "stdio",
@@ -312,7 +365,9 @@ fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
             required_runtime: &["uvx"],
             requires_host_app: true,
             download_url: "https://github.com/NationalSecurityAgency/ghidra/releases",
-            host_hint: "本地 IDA Pro 9+ (ida64.exe) 或 Ghidra 12+ (ghidraRun)",
+            host_hint: "本地 IDA Pro 9+ (idat/ida64/idalib) 或 Ghidra 12+",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "yakit-mcp",
@@ -329,22 +384,26 @@ fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
             requires_host_app: true,
             download_url: "https://github.com/yaklang/yakit/releases",
             host_hint: "本地运行中的 Yakit 客户端（127.0.0.1:11432/sse）",
+            docker_image: None,
+            docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "jadx-mcp",
             name: "jadx-mcp",
-            author: "JADX Community",
+            author: "JADX / Handler",
             direction: "移动 APK 逆向",
-            connection_badge: "stdio",
-            dependency_badge: "需本地本体",
-            description: "直接检索反编译后的 Android APK 类、方法、Manifest 与资源文件，支持一键前往官方开源 Release 下载。",
-            transport: "stdio",
-            command_or_url: "jadx-mcp",
+            connection_badge: "builtin_rust / WSL",
+            dependency_badge: "独立运行",
+            description: "直接调用本机或 WSL2 Kali 中的 JADX 执行无头 APK/DEX 反编译、AndroidManifest.xml 分析与源码正则检索。",
+            transport: "builtin_rust",
+            command_or_url: "builtin://jadx",
             args: &[],
             required_runtime: &[],
-            requires_host_app: true,
+            requires_host_app: false,
             download_url: "https://github.com/skylot/jadx/releases",
-            host_hint: "本地 JADX / jadx-gui 或 jadx-mcp 可执行文件",
+            host_hint: "本机或 WSL2 Kali jadx 二进制",
+            docker_image: None,
+            docker_extra_args: &[],
         },
     ]
 }
@@ -373,12 +432,25 @@ fn detect_local_host_app_path(spec_id: &str) -> Option<String> {
             None
         }
         "re-mcp" => {
-            for bin in ["ida64", "ida", "ghidraRun"] {
+            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                let ida_py = PathBuf::from(&home)
+                    .join("Desktop")
+                    .join("GitHub")
+                    .join("REA")
+                    .join("runtime")
+                    .join("ida-python")
+                    .join("python.exe");
+                if ida_py.is_file() {
+                    return Some(ida_py.display().to_string());
+                }
+            }
+            for bin in ["ida64", "ida", "idat", "ghidraRun"] {
                 if binary_in_path(bin) {
                     return Some(format!("{bin} (PATH)"));
                 }
             }
             let win_candidates = [
+                r"C:\Program Files\IDA Professional 9.4\idat.exe",
                 r"C:\Program Files\IDA Professional 9.0\ida64.exe",
                 r"C:\Program Files\IDA Pro 9.0\ida64.exe",
                 r"C:\Program Files\IDA Pro 8.4\ida64.exe",
@@ -388,10 +460,58 @@ fn detect_local_host_app_path(spec_id: &str) -> Option<String> {
                     return Some(p.to_string());
                 }
             }
+            // Generic shallow scan under common security/tools roots (C:\, D:\, E:\) for IDA installations
+            for root in [r"C:\Tools", r"D:\Tools", r"D:\Security\Tools", r"E:\Tools"] {
+                if let Ok(entries) = fs::read_dir(root) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if !p.is_dir() {
+                            continue;
+                        }
+                        for exe in ["idat.exe", "ida64.exe", "ida.exe"] {
+                            if p.join(exe).is_file() {
+                                return Some(p.join(exe).display().to_string());
+                            }
+                        }
+                        if let Ok(sub) = fs::read_dir(&p) {
+                            for s in sub.flatten() {
+                                let sp = s.path();
+                                if sp.is_dir() {
+                                    for exe in ["idat.exe", "ida64.exe", "ida.exe"] {
+                                        if sp.join(exe).is_file() {
+                                            return Some(sp.join(exe).display().to_string());
+                                        }
+                                        if let Ok(ssub) = fs::read_dir(&sp) {
+                                            for ss in ssub.flatten() {
+                                                let ssp = ss.path();
+                                                if ssp.is_dir() && ssp.join(exe).is_file() {
+                                                    return Some(ssp.join(exe).display().to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             None
         }
         "rea-mcp" => {
             if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                let desktop_rea = PathBuf::from(&home)
+                    .join("Desktop")
+                    .join("GitHub")
+                    .join("REA")
+                    .join("runtime-6.8.0")
+                    .join("node_modules")
+                    .join("rea-agents")
+                    .join("scripts")
+                    .join("rea.mjs");
+                if desktop_rea.is_file() {
+                    return Some(desktop_rea.display().to_string());
+                }
                 let cand = PathBuf::from(home).join("rea").join("dist").join("index.js");
                 if cand.is_file() {
                     return Some(cand.display().to_string());
@@ -425,9 +545,145 @@ impl DesktopMcpRouterDelegate {
     }
 }
 
+fn is_mcp_tool_readonly_safe(server_id: &str, tool_name: &str) -> bool {
+    let low = tool_name.to_ascii_lowercase();
+    let srv = server_id.to_ascii_lowercase();
+    if matches!(srv.as_str(), "cve" | "kb" | "osint-mcp-server" | "cyberchef-mcp") {
+        return !low.contains("write") && !low.contains("delete") && !low.contains("update");
+    }
+    matches!(
+        low.as_str(),
+        "kali_env_capabilities"
+            | "kali_list_tools"
+            | "kali_web_fingerprint"
+            | "kali_dir_fuzz"
+            | "kali_jwt_cookie_audit"
+            | "kali_binary_triage"
+            | "kali_disasm_symbols"
+            | "kali_artifact_extract"
+            | "kali_net_diag"
+            | "mcp_discover_tools"
+    ) || low.contains("search")
+        || low.contains("read")
+        || low.contains("list")
+        || low.contains("inspect")
+        || low.contains("info")
+        || low.contains("audit")
+        || low.contains("triage")
+        || low.contains("enrich")
+}
+
+fn tool_matches_mcp_profile(profile: &str, server_id: &str, tool_name: &str) -> bool {
+    let p = profile.trim().to_ascii_lowercase();
+    let sid = server_id.trim().to_ascii_lowercase();
+    let t = tool_name.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "web" => {
+            matches!(
+                t.as_str(),
+                "kali_web_fingerprint"
+                    | "kali_dir_fuzz"
+                    | "kali_sqli_three_gate"
+                    | "kali_jwt_cookie_audit"
+                    | "kali_http_raw_replay"
+                    | "kali_host_exec"
+                    | "cve_enrich"
+                    | "kb_search"
+            ) || (sid.contains("playwright")
+                && (t.contains("navigate") || t.contains("snapshot") || t.contains("evaluate") || t.contains("click")))
+                || (sid.contains("yakit") && (t.contains("http") || t.contains("mitm") || t.contains("fuzz") || t.contains("scan")))
+        }
+        "re" => {
+            matches!(
+                t.as_str(),
+                "kali_binary_triage"
+                    | "kali_disasm_symbols"
+                    | "kali_gdb_batch_probe"
+                    | "kali_host_exec"
+                    | "kb_search"
+            ) || sid.contains("jadx")
+                || sid == "re-mcp"
+                || sid == "rea-mcp"
+                || t.starts_with("jadx_")
+        }
+        "ai_sec" | "aisec" => {
+            sid.contains("aig")
+                || sid.contains("semgrep")
+                || sid.contains("trivy")
+                || sid.contains("cloud-audit")
+                || matches!(t.as_str(), "cve_enrich" | "kb_search" | "kali_host_exec")
+        }
+        "osint" => {
+            sid.contains("osint")
+                || matches!(
+                    t.as_str(),
+                    "kali_web_fingerprint" | "kali_port_service_scan" | "cve_enrich" | "kb_search"
+                )
+        }
+        "cluster_ext" | "cluster" => {
+            matches!(
+                t.as_str(),
+                "kali_web_fingerprint"
+                    | "kali_dir_fuzz"
+                    | "kali_sqli_three_gate"
+                    | "kali_binary_triage"
+                    | "kali_http_raw_replay"
+                    | "kali_host_exec"
+                    | "cve_enrich"
+                    | "cve_search"
+                    | "kb_search"
+                    | "kb_read"
+                    | "container_exec"
+                    | "cyberchef_magic"
+                    | "magic"
+            )
+        }
+        _ => true,
+    }
+}
+
+fn mcp_discover_tools_schema() -> Value {
+    json!({
+        "name": "mcp_discover_tools",
+        "description": "MCP-Zero on-demand tool discovery across all enabled Handler MCP servers. Pass `query` and optional `server_hint`; returns concise tool names, one-line purpose, and required params while respecting PermissionCeiling.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Keyword or capability to search (e.g. 'sqli', 'jwt', 'binary', 'cve', 'semgrep')." },
+                "server_hint": { "type": "string", "description": "Optional MCP server id filter (e.g. 'kali-mcp', 'aig-mcp-scan', 'yakit-mcp')." }
+            },
+            "required": ["query"]
+        }
+    })
+}
+
+fn truncate_one_line(s: &str, max_chars: usize) -> String {
+    let first = s.lines().next().unwrap_or(s).trim();
+    let mut out = String::new();
+    for (i, ch) in first.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 #[async_trait::async_trait]
 impl McpRouterDelegate for DesktopMcpRouterDelegate {
     async fn handle_mcp_jsonrpc(&self, caller_agent: &str, payload: Value) -> Value {
+        self.handle_mcp_jsonrpc_with_context(caller_agent, None, None, payload)
+            .await
+    }
+
+    async fn handle_mcp_jsonrpc_with_context(
+        &self,
+        caller_agent: &str,
+        profile: Option<&str>,
+        ceiling: Option<handler_core::PermissionCeiling>,
+        payload: Value,
+    ) -> Value {
         let req_id = payload.get("id").cloned().unwrap_or(Value::Null);
         let method = payload
             .get("method")
@@ -456,20 +712,66 @@ impl McpRouterDelegate for DesktopMcpRouterDelegate {
             "tools/list" => {
                 let servers = self.state.load_mcp_v2_servers();
                 let mut tools = Vec::new();
+                let read_only = ceiling == Some(handler_core::PermissionCeiling::ReadOnly);
+                let prof = profile.map(str::trim).filter(|s| !s.is_empty());
+
+                // Always expose MCP-Zero on-demand discovery tool first when a role profile is active.
+                if prof.is_some() {
+                    tools.push(mcp_discover_tools_schema());
+                }
+
                 for srv in servers {
                     if !srv.enabled || !is_agent_allowed(&srv.allowed_agents, caller_agent) {
                         continue;
                     }
-                    if let Some(builtin) = self.state.resolve_builtin_mcp_server(&srv.id) {
-                        for info in builtin.list_tools() {
+                    if srv.transport == "builtin_rust" {
+                        if let Some(builtin) = self.state.resolve_builtin_mcp_server(&srv.id) {
+                            for info in builtin.list_tools() {
+                                if read_only && !is_mcp_tool_readonly_safe(&srv.id, &info.name) {
+                                    continue;
+                                }
+                                if let Some(p) = prof {
+                                    if !tool_matches_mcp_profile(p, &srv.id, &info.name) {
+                                        continue;
+                                    }
+                                }
+                                tools.push(json!({
+                                    "name": format!("{}__{}", srv.id, info.name),
+                                    "description": format!("[{}] {}", srv.name, truncate_one_line(&info.description, 160)),
+                                    "inputSchema": info.input_schema
+                                }));
+                            }
+                        }
+                    } else if !srv.last_tools.is_empty() {
+                        let per_srv_cap = if prof.is_some() { 6 } else { 64 };
+                        let mut added = 0usize;
+                        for tname in srv.last_tools.iter() {
+                            if added >= per_srv_cap {
+                                break;
+                            }
+                            if read_only && !is_mcp_tool_readonly_safe(&srv.id, tname) {
+                                continue;
+                            }
+                            if let Some(p) = prof {
+                                if !tool_matches_mcp_profile(p, &srv.id, tname) {
+                                    continue;
+                                }
+                            }
                             tools.push(json!({
-                                "name": format!("{}__{}", srv.id, info.name),
-                                "description": format!("[{}] {}", srv.name, info.description),
-                                "inputSchema": info.input_schema
+                                "name": format!("{}__{}", srv.id, tname),
+                                "description": format!("[{} · {}] External MCP tool `{}`", srv.name, srv.transport, tname),
+                                "inputSchema": { "type": "object", "additionalProperties": true }
                             }));
+                            added += 1;
                         }
                     }
                 }
+
+                // Cap profile view to 15 tools (keeping `mcp_discover_tools` at index 0) to minimize HarnessTax.
+                if prof.is_some() && tools.len() > 15 {
+                    tools.truncate(15);
+                }
+
                 json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -488,11 +790,40 @@ impl McpRouterDelegate for DesktopMcpRouterDelegate {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
+                // Built-in MCP-Zero virtual discovery tool
+                if raw_name == "mcp_discover_tools" || raw_name.ends_with("__mcp_discover_tools") {
+                    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                    let hint = args.get("server_hint").and_then(Value::as_str);
+                    let discovered = self.state.discover_mcp_tools(query, hint, ceiling);
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&discovered).unwrap_or_else(|_| "[]".to_string()) }],
+                            "isError": false
+                        }
+                    });
+                }
+
                 let (server_id, tool_name) = if let Some((sid, tname)) = raw_name.split_once("__") {
                     (sid.to_string(), tname.to_string())
                 } else {
                     ("cve".to_string(), raw_name.to_string())
                 };
+
+                // H-07: Enforce PermissionCeiling on MCP Router calls.
+                if ceiling == Some(handler_core::PermissionCeiling::ReadOnly)
+                    && !is_mcp_tool_readonly_safe(&server_id, &tool_name)
+                {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": format!("PermissionCeiling(read_only) denied mutating/active MCP tool `{server_id}__{tool_name}`") }],
+                            "isError": true
+                        }
+                    });
+                }
 
                 let servers = self.state.load_mcp_v2_servers();
                 let matched = servers
@@ -514,28 +845,83 @@ impl McpRouterDelegate for DesktopMcpRouterDelegate {
                 }
 
                 let call_res: Result<String, String> =
-                    if let Some(builtin) = self.state.resolve_builtin_mcp_server(&srv.id) {
-                        match builtin.call_tool(&tool_name, args).await {
-                            Ok(res) => {
-                                let txt = res
-                                    .content
-                                    .into_iter()
-                                    .filter_map(|c| c.text)
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                if res.is_error {
-                                    Err(txt)
-                                } else {
-                                    Ok(txt)
+                    if srv.transport == "builtin_rust" {
+                        if let Some(builtin) = self.state.resolve_builtin_mcp_server(&srv.id) {
+                            match builtin.call_tool(&tool_name, args).await {
+                                Ok(res) => {
+                                    let txt = res
+                                        .content
+                                        .into_iter()
+                                        .filter_map(|c| c.text)
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if res.is_error {
+                                        Err(txt)
+                                    } else {
+                                        Ok(txt)
+                                    }
                                 }
+                                Err(e) => Err(e.to_string()),
                             }
-                            Err(e) => Err(e.to_string()),
+                        } else {
+                            Err(format!("Builtin MCP `{}` handler not found.", srv.name))
                         }
                     } else {
-                        Err(format!(
-                            "External MCP `{}` requires direct stdio/SSE session probe first.",
-                            srv.name
-                        ))
+                        let scfg = McpServerConfig {
+                            name: srv.id.clone(),
+                            transport: srv.transport.clone(),
+                            command: if srv.transport == "stdio" {
+                                Some(srv.command_or_url.clone())
+                            } else {
+                                None
+                            },
+                            args: srv.args.clone(),
+                            url: if srv.transport != "stdio" {
+                                Some(srv.command_or_url.clone())
+                            } else {
+                                None
+                            },
+                            env: srv.env.clone(),
+                            headers: BTreeMap::new(),
+                            offline_safe: true,
+                        };
+                        let mode = lock_or_recover(&self.state.config).runtime.mode;
+                        let wd = self
+                            .state
+                            .config_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty());
+                        let timeout = srv.startup_timeout_secs.clamp(15, 120) as u64;
+                        match McpHub::connect_from_configs(
+                            std::slice::from_ref(&scfg),
+                            mode,
+                            timeout,
+                            wd,
+                        )
+                        .await
+                        {
+                            Ok(hub) => {
+                                let qualified = format!("{}:{tool_name}", scfg.name);
+                                let tmp_art = std::env::temp_dir().join("handler-mcp-router");
+                                let res = hub
+                                    .call_tool(
+                                        &qualified,
+                                        args,
+                                        "router",
+                                        "call",
+                                        &tmp_art,
+                                        GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+                                    )
+                                    .await;
+                                let _ = hub.shutdown_all().await;
+                                match res {
+                                    Ok(out) if !out.is_error => Ok(out.inline_text),
+                                    Ok(out) => Err(out.inline_text),
+                                    Err(e) => Err(e.to_string()),
+                                }
+                            }
+                            Err(e) => Err(format!("External MCP `{}` connect failed: {e}", srv.name)),
+                        }
                     };
 
                 let elapsed_ms = started.elapsed().as_millis() as i64;
@@ -609,7 +995,120 @@ impl DesktopState {
         self.gateway.set_mcp_router_delegate(delegate);
     }
 
+    /// MCP-Zero on-demand tool discovery (`design-v0-6-5.md` §3.2): returns concise matches
+    /// (server, tool, purpose, required params) across all enabled MCP servers, automatically
+    /// filtering out mutating/destructive tools under `PermissionCeiling::ReadOnly`.
+    pub fn discover_mcp_tools(
+        &self,
+        query: &str,
+        server_hint: Option<&str>,
+        ceiling: Option<handler_core::PermissionCeiling>,
+    ) -> Value {
+        let q_tokens: Vec<String> = query
+            .to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let hint_low = server_hint
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let read_only = ceiling == Some(handler_core::PermissionCeiling::ReadOnly);
+
+        let mut matches: Vec<(usize, Value)> = Vec::new();
+        for srv in self.load_mcp_v2_servers() {
+            if !srv.enabled {
+                continue;
+            }
+            if let Some(ref h) = hint_low {
+                if !srv.id.to_ascii_lowercase().contains(h)
+                    && !srv.name.to_ascii_lowercase().contains(h)
+                {
+                    continue;
+                }
+            }
+            if srv.transport == "builtin_rust" {
+                if let Some(builtin) = self.resolve_builtin_mcp_server(&srv.id) {
+                    for info in builtin.list_tools() {
+                        if read_only && !is_mcp_tool_readonly_safe(&srv.id, &info.name) {
+                            continue;
+                        }
+                        let hay = format!(
+                            "{} {} {} {}",
+                            srv.id, srv.name, info.name, info.description
+                        )
+                        .to_ascii_lowercase();
+                        let score = if q_tokens.is_empty() {
+                            1
+                        } else {
+                            q_tokens.iter().filter(|tok| hay.contains(tok.as_str())).count()
+                        };
+                        if score == 0 {
+                            continue;
+                        }
+                        let req_params: Vec<String> = info
+                            .input_schema
+                            .get("required")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        matches.push((
+                            score,
+                            json!({
+                                "server": srv.id,
+                                "tool": info.name,
+                                "qualified": format!("{}__{}", srv.id, info.name),
+                                "purpose": truncate_one_line(&info.description, 120),
+                                "required": req_params,
+                            }),
+                        ));
+                    }
+                }
+            } else {
+                for tname in srv.last_tools.iter().take(64) {
+                    if read_only && !is_mcp_tool_readonly_safe(&srv.id, tname) {
+                        continue;
+                    }
+                    let hay = format!("{} {} {}", srv.id, srv.name, tname).to_ascii_lowercase();
+                    let score = if q_tokens.is_empty() {
+                        1
+                    } else {
+                        q_tokens.iter().filter(|tok| hay.contains(tok.as_str())).count()
+                    };
+                    if score == 0 {
+                        continue;
+                    }
+                    matches.push((
+                        score,
+                        json!({
+                            "server": srv.id,
+                            "tool": tname,
+                            "qualified": format!("{}__{}", srv.id, tname),
+                            "purpose": format!("[{}] External MCP tool `{tname}`", srv.name),
+                            "required": [],
+                        }),
+                    ));
+                }
+            }
+        }
+        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        let items: Vec<Value> = matches.into_iter().take(15).map(|(_, v)| v).collect();
+        json!({
+            "query": query,
+            "server_hint": server_hint,
+            "permission_ceiling": ceiling.map(|c| c.as_str()).unwrap_or("unrestricted"),
+            "count": items.len(),
+            "tools": items,
+        })
+    }
+
     pub fn resolve_builtin_mcp_server(&self, id: &str) -> Option<Arc<dyn BuiltinMcpServer>> {
+        let distro = self.kali_server.distro().to_string();
         match id.trim().to_ascii_lowercase().as_str() {
             "cve" | "cve-mcp" => Some(Arc::clone(&self.cve_server) as Arc<dyn BuiltinMcpServer>),
             "kb" | "kb-mcp" | "知识库-mcp" => Some(Arc::new(KnowledgeBaseMcpServer::new(Arc::clone(
@@ -624,8 +1123,80 @@ impl DesktopState {
             "kali_mcp" | "kali-mcp" => {
                 Some(Arc::clone(&self.kali_server) as Arc<dyn BuiltinMcpServer>)
             }
+            "aig" | "aig-mcp-scan" => Some(Arc::new(AigMcpServer::new()) as Arc<dyn BuiltinMcpServer>),
+            "osint" | "osint-mcp" | "osint-mcp-server" => {
+                Some(Arc::new(OsintMcpServer::new()) as Arc<dyn BuiltinMcpServer>)
+            }
+            "jadx" | "jadx-mcp" => {
+                Some(Arc::new(JadxMcpServer::new(distro)) as Arc<dyn BuiltinMcpServer>)
+            }
+            "trivy" | "trivy-mcp" => {
+                Some(Arc::new(TrivyMcpServer::new(distro)) as Arc<dyn BuiltinMcpServer>)
+            }
+            "semgrep" | "semgrep-mcp" => {
+                Some(Arc::new(SemgrepMcpServer::new(distro)) as Arc<dyn BuiltinMcpServer>)
+            }
+            "cloud-audit" | "cloud-audit-mcp" => {
+                Some(Arc::new(CloudAuditMcpServer::new()) as Arc<dyn BuiltinMcpServer>)
+            }
             _ => None,
         }
+    }
+
+    /// Checks whether `image` already exists locally via `docker image inspect` using the resolved
+    /// Docker CLI binary; only runs `docker pull` when missing locally.
+    /// Module 6 (§7.1) lightweight regression guard: returns structured `DOCKER_DAEMON_OFFLINE`
+    /// with one-click native fallback guidance whenever `npipe` / Docker daemon is unreachable.
+    async fn ensure_docker_image_available(
+        &self,
+        image: &str,
+        pull_if_missing: bool,
+    ) -> anyhow::Result<PathBuf> {
+        let (docker_ok, _, err_hint) = self.docker_engine.check_daemon();
+        if !docker_ok {
+            let raw_hint = err_hint.unwrap_or_else(|| "Docker Desktop / npipe 未连接".to_string());
+            anyhow::bail!(
+                "DOCKER_DAEMON_OFFLINE: Docker 引擎或 npipe 管道不可达，无法连接镜像 `{image}`（{raw_hint}）。可点击「保留当前原生版」一键回退，已保存配置不受影响。"
+            );
+        }
+        let docker_bin = resolve_docker_binary();
+        let inspect_ok = tokio::time::timeout(
+            Duration::from_secs(10),
+            handler_runner::hidden_command(&docker_bin)
+                .args(["image", "inspect", image])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .is_some_and(|st| st.success());
+
+        if inspect_ok {
+            return Ok(docker_bin);
+        }
+        if !pull_if_missing {
+            anyhow::bail!("本地未找到 Docker 镜像 `{image}`，请先拉取该镜像");
+        }
+        let out = tokio::time::timeout(
+            Duration::from_secs(300),
+            handler_runner::hidden_command(&docker_bin)
+                .args(["pull", image])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("拉取 Docker 镜像 `{image}` 超时（300s）"))?
+        .map_err(|e| anyhow::anyhow!("调用 `{}` pull 失败: {e}", docker_bin.display()))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            anyhow::bail!("拉取 Docker 镜像 `{image}` 失败: {detail}");
+        }
+        Ok(docker_bin)
     }
 
     pub fn probe_docker_env_capabilities(&self) -> DockerEnvProbeDto {
@@ -702,6 +1273,11 @@ impl DesktopState {
                 allowed_agents: vec!["*".to_string()],
                 last_probe_status: Some("ok".to_string()),
                 last_tool_count: 0,
+                last_tools: Vec::new(),
+                notes: String::new(),
+                startup_timeout_secs: 60,
+                docker_image: None,
+                runtime_mode: "native".to_string(),
                 updated_at: Utc::now().timestamp(),
             };
             let _ = store.upsert_mcp_server_v2(&rec);
@@ -725,48 +1301,94 @@ impl DesktopState {
             .flat_map(|s| vec![s.id.to_ascii_lowercase(), s.name.to_ascii_lowercase()])
             .collect();
 
+        let specs_map: BTreeMap<String, DiscoverSpec> = curated_12_mcp_specs()
+            .into_iter()
+            .map(|sp| (sp.id.to_ascii_lowercase(), sp))
+            .collect();
+
         let mut library = Vec::with_capacity(servers.len());
         for srv in servers {
-            let mut tools = Vec::new();
+            let mut tools = srv.last_tools.clone();
             let mut probe_status = srv
                 .last_probe_status
                 .clone()
                 .unwrap_or_else(|| "ok".to_string());
-            let mut tool_count = srv.last_tool_count.max(0) as usize;
+            let mut tool_count = if !tools.is_empty() {
+                tools.len()
+            } else {
+                srv.last_tool_count.max(0) as usize
+            };
             let mut summary_hint = if srv.args.is_empty() {
                 srv.command_or_url.clone()
             } else {
                 format!("{} {}", srv.command_or_url, srv.args.join(" "))
             };
             let mut d_env = None;
+            let is_builtin_runtime = srv.transport == "builtin_rust";
 
-            if let Some(builtin) = self.resolve_builtin_mcp_server(&srv.id) {
-                tools = builtin.list_tools().into_iter().map(|t| t.name).collect();
-                tool_count = tools.len();
-                probe_status = "ok".to_string();
-                match srv.id.as_str() {
-                    "cve" => {
-                        summary_hint = "Rust 原生漏洞情报（NVD/EPSS/KEV/OSV + 24h SQLite 缓存）".to_string();
-                    }
-                    "kb" => {
-                        summary_hint = "5 文件夹离线知识库 + FTS5 全文检索与 CRUD".to_string();
-                    }
-                    "docker" => {
-                        summary_hint = docker_env.summary.clone();
-                        if !docker_env.docker_available {
-                            probe_status = "host_app_stopped".to_string();
+            if is_builtin_runtime {
+                if let Some(builtin) = self.resolve_builtin_mcp_server(&srv.id) {
+                    tools = builtin.list_tools().into_iter().map(|t| t.name).collect();
+                    tool_count = tools.len();
+                    probe_status = "ok".to_string();
+                    match srv.id.as_str() {
+                        "cve" => {
+                            summary_hint = "Rust 原生漏洞情报（NVD/EPSS/KEV/OSV + 24h SQLite 缓存）".to_string();
                         }
-                        d_env = Some(docker_env.clone());
+                        "kb" => {
+                            summary_hint = "5 文件夹离线知识库 + FTS5 全文检索与 CRUD".to_string();
+                        }
+                        "docker" => {
+                            summary_hint = docker_env.summary.clone();
+                            if !docker_env.docker_available {
+                                probe_status = "host_app_stopped".to_string();
+                            }
+                            d_env = Some(docker_env.clone());
+                        }
+                        "cyberchef-mcp" => {
+                            summary_hint = "Handler 原生 Rust CyberChef 引擎（零依赖，支持一键切换 Docker v4 全量版）".to_string();
+                        }
+                        "kali-mcp" => {
+                            summary_hint = "WSL2 Kali 原生 15 工具总线（绑定 HostExecContext 与 PermissionCeiling）".to_string();
+                        }
+                        "aig-mcp-scan" => {
+                            summary_hint = "腾讯朱雀 A.I.G 方法论原生审计引擎（MCP/Skill/提示词注入/AI 基础设施）".to_string();
+                        }
+                        "osint-mcp-server" => {
+                            summary_hint = "原生 Rust OSINT 引擎（DNS/HTTP 指纹/Robots/RDAP/crt.sh）".to_string();
+                        }
+                        "jadx-mcp" => {
+                            summary_hint = "无头 JADX APK 反编译、Manifest 解析与源码检索引擎".to_string();
+                        }
+                        "trivy-mcp" => {
+                            summary_hint = "Trivy 文件系统/镜像/IaC 漏洞与供应链扫描引擎".to_string();
+                        }
+                        "semgrep-mcp" => {
+                            summary_hint = "Semgrep CLI + 内置 OWASP Top 10 离线 SAST 引擎（支持切换 Docker）".to_string();
+                        }
+                        "cloud-audit-mcp" => {
+                            summary_hint = "K8s RBAC/Pod、Dockerfile/Terraform IaC 与 Docker 安全基线审计引擎".to_string();
+                        }
+                        _ => {}
                     }
-                    "cyberchef-mcp" => {
-                        summary_hint = "Handler 原生 Rust CyberChef 引擎（零 Docker 依赖）".to_string();
-                    }
-                    "kali-mcp" => {
-                        summary_hint = "WSL Kali / 本机综合渗透工具总线".to_string();
-                    }
-                    _ => {}
                 }
             }
+            let effective_docker_image = srv
+                .docker_image
+                .clone()
+                .filter(|img| {
+                    !matches!(
+                        img.trim(),
+                        "ghcr.io/gchq/cyberchef:latest"
+                            | "ghcr.io/tencent/ai-infra-guard:latest"
+                            | "kalilinux/kali-rolling:latest"
+                    )
+                })
+                .or_else(|| {
+                    specs_map
+                        .get(&srv.id.to_ascii_lowercase())
+                        .and_then(|sp| sp.docker_image.map(ToString::to_string))
+                });
 
             library.push(McpLibraryItemDto {
                 id: srv.id,
@@ -783,6 +1405,14 @@ impl DesktopState {
                 last_tool_count: tool_count,
                 tools,
                 summary_hint,
+                notes: srv.notes,
+                startup_timeout_secs: srv.startup_timeout_secs.max(5),
+                docker_image: effective_docker_image,
+                runtime_mode: if srv.runtime_mode.is_empty() {
+                    "native".to_string()
+                } else {
+                    srv.runtime_mode
+                },
                 docker_env: d_env,
             });
         }
@@ -802,6 +1432,7 @@ impl DesktopState {
                 args: sp.args.iter().map(|s| (*s).to_string()).collect(),
                 download_url: sp.download_url.to_string(),
                 host_hint: sp.host_hint.to_string(),
+                docker_image: sp.docker_image.map(ToString::to_string),
                 installed: installed_ids.contains(&sp.id.to_ascii_lowercase()),
             })
             .collect();
@@ -827,6 +1458,7 @@ impl DesktopState {
             discover,
             call_stats_7d,
             recent_logs,
+            last_restore_report: disk.last_restore_report,
         })
     }
 
@@ -858,7 +1490,7 @@ impl DesktopState {
                 let installed_agent_ids: Vec<String> = self
                     .detect_external_agents()
                     .into_iter()
-                    .filter(|a| a.installed)
+                    .filter(|a| a.installed && a.enabled)
                     .map(|a| a.id)
                     .collect();
                 let wired = crate::agent_wiring::apply_mcp_router_to_external_agents(
@@ -869,13 +1501,22 @@ impl DesktopState {
                     &self.user_home_dir,
                 )?;
                 disk.wired_agents = wired;
+                disk.last_restore_report = None;
             } else {
-                // Single-process injection mode: restore any prior global takeover cleanly
-                let _ = crate::agent_wiring::restore_mcp_router_external_agents(&self.handler_home());
+                // Single-process injection mode: conflict-aware restore of any prior global takeover (`H-08`)
+                if let Ok(rep) = crate::agent_wiring::restore_mcp_router_external_agents_detailed(
+                    &self.handler_home(),
+                ) {
+                    disk.last_restore_report = Some(rep);
+                }
                 disk.wired_agents.clear();
             }
         } else {
-            let _ = crate::agent_wiring::restore_mcp_router_external_agents(&self.handler_home());
+            if let Ok(rep) = crate::agent_wiring::restore_mcp_router_external_agents_detailed(
+                &self.handler_home(),
+            ) {
+                disk.last_restore_report = Some(rep);
+            }
             disk.wired_agents.clear();
         }
 
@@ -912,6 +1553,186 @@ impl DesktopState {
         let store = GraphStore::open(&self.orchestration_db_path())?;
         let _ = store.delete_mcp_server_v2(id)?;
         let _ = self.delete_mcp_server(id);
+        self.mcp_bus_get_state()
+    }
+
+    /// Updates an installed MCP server's full configuration (Form / JSON detail editor).
+    pub fn mcp_library_update(
+        &self,
+        req: McpLibraryUpdateRequest,
+    ) -> anyhow::Result<McpBusStateDto> {
+        let clean_id = req.id.trim();
+        if clean_id.is_empty() {
+            anyhow::bail!("MCP ID 不能为空");
+        }
+        let clean_name = req.name.trim();
+        if clean_name.is_empty() {
+            anyhow::bail!("MCP 名称不能为空");
+        }
+        let norm_transport = match req.transport.trim().to_ascii_lowercase().as_str() {
+            "stdio" | "command" | "cmd" => "stdio".to_string(),
+            "http" | "streamable_http" => "streamable_http".to_string(),
+            "sse" => "sse".to_string(),
+            "builtin_rust" | "builtin" => "builtin_rust".to_string(),
+            other => other.to_string(),
+        };
+        let clean_cmd = req.command_or_url.trim().to_string();
+        if clean_cmd.is_empty() {
+            anyhow::bail!("命令或 URL 不能为空");
+        }
+        if matches!(norm_transport.as_str(), "sse" | "streamable_http") {
+            validate_sse_endpoint_origin(&clean_cmd, &clean_cmd)
+                .map_err(|e| anyhow::anyhow!("ARTEX URL 校验失败: {e}"))?;
+        }
+
+        let store = GraphStore::open(&self.orchestration_db_path())?;
+        let _ = store.seed_default_builtin_mcps();
+        let existing = store.get_mcp_server_v2(clean_id)?;
+        let rec = McpServerV2Record {
+            id: existing
+                .as_ref()
+                .map(|e| e.id.clone())
+                .unwrap_or_else(|| clean_id.to_string()),
+            name: clean_name.to_string(),
+            source: existing
+                .as_ref()
+                .map(|e| e.source.clone())
+                .unwrap_or_else(|| "custom".to_string()),
+            transport: norm_transport.clone(),
+            command_or_url: clean_cmd.clone(),
+            args: req.args.clone(),
+            env: req.env.clone(),
+            enabled: existing.as_ref().map(|e| e.enabled).unwrap_or(true),
+            host_app_path: req
+                .host_app_path
+                .or_else(|| existing.as_ref().and_then(|e| e.host_app_path.clone())),
+            allowed_agents: existing
+                .as_ref()
+                .map(|e| e.allowed_agents.clone())
+                .unwrap_or_else(|| vec!["*".to_string()]),
+            last_probe_status: existing.as_ref().and_then(|e| e.last_probe_status.clone()),
+            last_tool_count: existing.as_ref().map(|e| e.last_tool_count).unwrap_or(0),
+            last_tools: existing.as_ref().map(|e| e.last_tools.clone()).unwrap_or_default(),
+            notes: req.notes,
+            startup_timeout_secs: req
+                .startup_timeout_secs
+                .or_else(|| existing.as_ref().map(|e| e.startup_timeout_secs))
+                .unwrap_or(60)
+                .clamp(5, 600),
+            docker_image: req
+                .docker_image
+                .or_else(|| existing.as_ref().and_then(|e| e.docker_image.clone())),
+            runtime_mode: req
+                .runtime_mode
+                .or_else(|| existing.as_ref().map(|e| e.runtime_mode.clone()))
+                .unwrap_or_else(|| "native".to_string()),
+            updated_at: Utc::now().timestamp(),
+        };
+        store.upsert_mcp_server_v2(&rec)?;
+
+        if norm_transport != "builtin_rust" {
+            let cfg_entry = McpServerConfig {
+                name: rec.id.clone(),
+                transport: norm_transport.clone(),
+                command: if norm_transport == "stdio" {
+                    Some(clean_cmd.clone())
+                } else {
+                    None
+                },
+                args: rec.args.clone(),
+                url: if norm_transport != "stdio" {
+                    Some(clean_cmd.clone())
+                } else {
+                    None
+                },
+                env: rec.env.clone(),
+                headers: BTreeMap::new(),
+                offline_safe: true,
+            };
+            let _ = self.upsert_mcp_server(cfg_entry);
+        }
+        self.mcp_bus_get_state()
+    }
+
+    /// Switches a Docker-optional MCP between Native/Builtin mode and Docker Container mode,
+    /// optionally pulling the Docker image first and connecting/probing immediately.
+    pub async fn mcp_library_switch_docker(
+        &self,
+        id: &str,
+        use_docker: bool,
+        pull_image: bool,
+    ) -> anyhow::Result<McpBusStateDto> {
+        let store = GraphStore::open(&self.orchestration_db_path())?;
+        let _ = store.seed_default_builtin_mcps();
+        let mut srv = store
+            .get_mcp_server_v2(id)?
+            .ok_or_else(|| anyhow::anyhow!("未找到资源库 MCP `{id}`"))?;
+        let spec_opt = curated_12_mcp_specs()
+            .into_iter()
+            .find(|s| s.id.eq_ignore_ascii_case(&srv.id));
+
+        if use_docker {
+            let image = srv
+                .docker_image
+                .clone()
+                .filter(|img| {
+                    !matches!(
+                        img.trim(),
+                        "ghcr.io/gchq/cyberchef:latest"
+                            | "ghcr.io/tencent/ai-infra-guard:latest"
+                            | "kalilinux/kali-rolling:latest"
+                    )
+                })
+                .or_else(|| spec_opt.as_ref().and_then(|s| s.docker_image.map(ToString::to_string)))
+                .ok_or_else(|| anyhow::anyhow!("`{}` 未配置可用 Docker 镜像", srv.name))?;
+
+            let _docker_bin = self.ensure_docker_image_available(&image, pull_image).await?;
+
+            let mut docker_args = vec![
+                "run".to_string(),
+                "-i".to_string(),
+                "--rm".to_string(),
+                image.clone(),
+            ];
+            if let Some(ref sp) = spec_opt {
+                for extra in sp.docker_extra_args {
+                    docker_args.push((*extra).to_string());
+                }
+            }
+            srv.transport = "stdio".to_string();
+            srv.command_or_url = "docker".to_string();
+            srv.args = docker_args;
+            srv.docker_image = Some(image);
+            srv.runtime_mode = "docker".to_string();
+            srv.updated_at = Utc::now().timestamp();
+            store.upsert_mcp_server_v2(&srv)?;
+
+            let _ = self.upsert_mcp_server(McpServerConfig {
+                name: srv.id.clone(),
+                transport: "stdio".to_string(),
+                command: Some("docker".to_string()),
+                args: srv.args.clone(),
+                url: None,
+                env: srv.env.clone(),
+                headers: BTreeMap::new(),
+                offline_safe: true,
+            });
+        } else {
+            if let Some(sp) = spec_opt {
+                srv.transport = sp.transport.to_string();
+                srv.command_or_url = sp.command_or_url.to_string();
+                srv.args = sp.args.iter().map(|s| (*s).to_string()).collect();
+                srv.docker_image = sp.docker_image.map(ToString::to_string);
+            }
+            srv.runtime_mode = "native".to_string();
+            srv.updated_at = Utc::now().timestamp();
+            store.upsert_mcp_server_v2(&srv)?;
+            if srv.transport == "builtin_rust" {
+                let _ = self.delete_mcp_server(&srv.id);
+            }
+        }
+
+        let _ = self.mcp_library_probe(&srv.id).await;
         self.mcp_bus_get_state()
     }
 
@@ -990,27 +1811,53 @@ impl DesktopState {
         let mut command_or_url = spec.command_or_url.to_string();
         let mut args: Vec<String> = spec.args.iter().map(|s| (*s).to_string()).collect();
         let mut transport = spec.transport.to_string();
+        let mut runtime_mode = "native".to_string();
 
-        if req.use_docker_variant && spec.id == "cyberchef-mcp" {
-            transport = "stdio".to_string();
-            command_or_url = "docker".to_string();
-            args = vec![
-                "run".to_string(),
-                "-i".to_string(),
-                "--rm".to_string(),
-                "ghcr.io/gchq/cyberchef-mcp:latest".to_string(),
-            ];
+        if req.use_docker_variant {
+            if let Some(image) = spec.docker_image {
+                let _docker_bin = self.ensure_docker_image_available(image, true).await?;
+                transport = "stdio".to_string();
+                command_or_url = "docker".to_string();
+                args = vec!["run".to_string(), "-i".to_string(), "--rm".to_string(), image.to_string()];
+                for extra in spec.docker_extra_args {
+                    args.push((*extra).to_string());
+                }
+                runtime_mode = "docker".to_string();
+            }
         } else if let Some(ref custom_path) = req.host_app_path {
             let trimmed = custom_path.trim();
             if !trimmed.is_empty() {
                 if spec.id == "rea-mcp" {
                     let p = Path::new(trimmed);
                     let entry = if p.is_dir() {
-                        p.join("dist").join("index.js")
+                        let mjs = p
+                            .join("runtime-6.8.0")
+                            .join("node_modules")
+                            .join("rea-agents")
+                            .join("scripts")
+                            .join("rea.mjs");
+                        if mjs.is_file() {
+                            mjs
+                        } else {
+                            p.join("dist").join("index.js")
+                        }
                     } else {
                         p.to_path_buf()
                     };
-                    args = vec![entry.display().to_string()];
+                    args = if entry.extension().and_then(|e| e.to_str()) == Some("mjs") {
+                        vec![entry.display().to_string(), "--mcp".to_string()]
+                    } else {
+                        vec![entry.display().to_string()]
+                    };
+                } else if spec.id == "re-mcp" && trimmed.to_ascii_lowercase().ends_with("python.exe") {
+                    command_or_url = trimmed.to_string();
+                    args = vec![
+                        "-m".to_string(),
+                        "ida_pro_mcp.idalib_supervisor".to_string(),
+                        "--stdio".to_string(),
+                        "--max-workers".to_string(),
+                        "1".to_string(),
+                    ];
                 } else if matches!(spec.id, "trivy-mcp" | "jadx-mcp") {
                     command_or_url = trimmed.to_string();
                 }
@@ -1020,8 +1867,6 @@ impl DesktopState {
         let enabled = !req.install_disabled;
         let initial_probe = if req.install_disabled {
             "host_app_stopped".to_string()
-        } else if transport == "builtin_rust" {
-            "ok".to_string()
         } else {
             "ok".to_string()
         };
@@ -1039,6 +1884,11 @@ impl DesktopState {
             allowed_agents: vec!["*".to_string()],
             last_probe_status: Some(initial_probe),
             last_tool_count: 0,
+            last_tools: Vec::new(),
+            notes: spec.description.to_string(),
+            startup_timeout_secs: 60,
+            docker_image: spec.docker_image.map(ToString::to_string),
+            runtime_mode,
             updated_at: Utc::now().timestamp(),
         };
 
@@ -1084,26 +1934,28 @@ impl DesktopState {
             .get_mcp_server_v2(id)?
             .ok_or_else(|| anyhow::anyhow!("未找到资源库 MCP `{id}`"))?;
 
-        if let Some(builtin) = self.resolve_builtin_mcp_server(&srv.id) {
-            let tools: Vec<String> = builtin.list_tools().into_iter().map(|t| t.name).collect();
-            let status = if srv.id == "docker" && !self.docker_engine.check_daemon().0 {
-                "host_app_stopped"
-            } else {
-                "ok"
-            };
-            let _ = store.update_mcp_server_v2_probe(&srv.id, status, tools.len() as i64);
-            return Ok(McpLibraryProbeResultDto {
-                id: srv.id,
-                status: status.to_string(),
-                tool_count: tools.len(),
-                tools,
-                latency_ms: started.elapsed().as_millis() as u64,
-                message: if status == "ok" {
-                    "内置 Rust MCP 握手就绪".to_string()
+        if srv.transport == "builtin_rust" {
+            if let Some(builtin) = self.resolve_builtin_mcp_server(&srv.id) {
+                let tools: Vec<String> = builtin.list_tools().into_iter().map(|t| t.name).collect();
+                let status = if srv.id == "docker" && !self.docker_engine.check_daemon().0 {
+                    "host_app_stopped"
                 } else {
-                    "Docker Desktop 未启动（已优雅提示，可在启动后重新探测）".to_string()
-                },
-            });
+                    "ok"
+                };
+                let _ = store.update_mcp_server_v2_probe_with_tools(&srv.id, status, &tools);
+                return Ok(McpLibraryProbeResultDto {
+                    id: srv.id,
+                    status: status.to_string(),
+                    tool_count: tools.len(),
+                    tools,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    message: if status == "ok" {
+                        "内置 Rust MCP 握手就绪".to_string()
+                    } else {
+                        "Docker Desktop 未启动（已优雅提示，可在启动后重新探测）".to_string()
+                    },
+                });
+            }
         }
 
         // For SSE servers, first do fast TCP reachability check so stopped host apps show amber `host_app_stopped`
@@ -1118,7 +1970,7 @@ impl DesktopState {
                     .await
                     .is_ok_and(|r| r.is_ok());
                     if !reachable {
-                        let _ = store.update_mcp_server_v2_probe(&srv.id, "host_app_stopped", 0);
+                        let _ = store.update_mcp_server_v2_probe_with_tools(&srv.id, "host_app_stopped", &[]);
                         return Ok(McpLibraryProbeResultDto {
                             id: srv.id,
                             status: "host_app_stopped".to_string(),
@@ -1157,7 +2009,8 @@ impl DesktopState {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
 
-        match McpHub::connect_from_configs(std::slice::from_ref(&cfg), mode, 8, wd.as_deref()).await {
+        let timeout_secs = (srv.startup_timeout_secs.clamp(5, 300) as u64).min(30);
+        match McpHub::connect_from_configs(std::slice::from_ref(&cfg), mode, timeout_secs, wd.as_deref()).await {
             Ok(hub) => {
                 let tools: Vec<String> = hub
                     .list_tools()
@@ -1165,7 +2018,18 @@ impl DesktopState {
                     .map(|t| t.tool_name.clone())
                     .collect();
                 let _ = hub.shutdown_all().await;
-                let _ = store.update_mcp_server_v2_probe(&srv.id, "ok", tools.len() as i64);
+                if tools.is_empty() {
+                    let _ = store.update_mcp_server_v2_probe_with_tools(&srv.id, "error", &[]);
+                    return Ok(McpLibraryProbeResultDto {
+                        id: srv.id,
+                        status: "error".to_string(),
+                        tool_count: 0,
+                        tools: Vec::new(),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        message: "MCP 握手未返回可用工具，请检查命令、Docker 镜像或运行时环境".to_string(),
+                    });
+                }
+                let _ = store.update_mcp_server_v2_probe_with_tools(&srv.id, "ok", &tools);
                 Ok(McpLibraryProbeResultDto {
                     id: srv.id,
                     status: "ok".to_string(),
@@ -1187,7 +2051,7 @@ impl DesktopState {
                 } else {
                     "error"
                 };
-                let _ = store.update_mcp_server_v2_probe(&srv.id, status, 0);
+                let _ = store.update_mcp_server_v2_probe_with_tools(&srv.id, status, &[]);
                 Ok(McpLibraryProbeResultDto {
                     id: srv.id,
                     status: status.to_string(),

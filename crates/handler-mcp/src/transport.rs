@@ -1,7 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::Mutex;
+use tokio::sync::{oneshot, Mutex};
 use url::Url;
 
 use crate::error::{McpError, McpResult};
@@ -79,15 +80,89 @@ fn spawn_with_windows_python_fallback(
     env: &BTreeMap<String, String>,
     working_dir: Option<&Path>,
 ) -> McpResult<Child> {
-    let candidates: Vec<&str> = if cfg!(windows) && command == "python3" {
-        vec!["python", "python3"]
+    let trimmed = command.trim();
+    let low = trimmed.to_ascii_lowercase();
+
+    // Resolve `docker` / `docker.exe` to the actual Windows executable so CreateProcessW
+    // never fails with os error 2 or os error 193 on extensionless POSIX shims.
+    if low == "docker" || low == "docker.exe" {
+        let resolved = crate::docker_server::resolve_docker_binary();
+        let mut cmd = hidden_command(resolved);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if !env.is_empty() {
+            cmd.envs(env);
+        }
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        return cmd.spawn().map_err(|source| McpError::SpawnFailed {
+            command: command.to_string(),
+            source,
+        });
+    }
+
+    // On Windows, Node/Python package-manager shims (`npx`, `npm`, `pnpm`, `yarn`, `*.cmd`, `*.bat`)
+    // are batch scripts that cannot be executed directly by CreateProcessW without `cmd.exe /C`.
+    #[cfg(windows)]
+    {
+        let is_cmd_shim = matches!(
+            low.as_str(),
+            "npx" | "npx.cmd" | "npm" | "npm.cmd" | "pnpm" | "pnpm.cmd" | "yarn" | "yarn.cmd"
+        ) || low.ends_with(".cmd")
+            || low.ends_with(".bat");
+        if is_cmd_shim {
+            let mut cmd = hidden_command("cmd.exe");
+            cmd.arg("/C").arg(trimmed).args(args);
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if !env.is_empty() {
+                cmd.envs(env);
+            }
+            if let Some(dir) = working_dir {
+                cmd.current_dir(dir);
+            }
+            return cmd.spawn().map_err(|source| McpError::SpawnFailed {
+                command: command.to_string(),
+                source,
+            });
+        }
+    }
+
+    let mut candidates: Vec<String> = if cfg!(windows) && low == "python3" {
+        vec!["python".to_string(), "python3".to_string()]
+    } else if cfg!(windows) && matches!(low.as_str(), "uvx" | "uv") {
+        let mut list = vec![format!("{trimmed}.exe"), trimmed.to_string()];
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            let local_bin = std::path::PathBuf::from(&home)
+                .join(".local")
+                .join("bin")
+                .join(format!("{trimmed}.exe"));
+            if local_bin.is_file() {
+                list.insert(0, local_bin.display().to_string());
+            }
+            let cargo_bin = std::path::PathBuf::from(&home)
+                .join(".cargo")
+                .join("bin")
+                .join(format!("{trimmed}.exe"));
+            if cargo_bin.is_file() {
+                list.insert(0, cargo_bin.display().to_string());
+            }
+        }
+        list
     } else {
-        vec![command]
+        vec![trimmed.to_string()]
     };
+    candidates.dedup();
 
     let mut last_err: Option<std::io::Error> = None;
     for candidate in candidates {
-        let mut cmd = hidden_command(candidate);
+        let mut cmd = hidden_command(&candidate);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -152,10 +227,12 @@ impl McpTransport for StdioMcpTransport {
                     ));
                 }
                 let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
+                if trimmed.is_empty() || !trimmed.starts_with('{') {
                     continue;
                 }
-                let parsed: JsonRpcResponse = serde_json::from_str(trimmed)?;
+                let Ok(parsed) = serde_json::from_str::<JsonRpcResponse>(trimmed) else {
+                    continue;
+                };
                 if parsed.id == Some(id) || parsed.id.is_none() {
                     return Ok(parsed);
                 }
@@ -393,6 +470,281 @@ impl McpTransport for HttpMcpTransport {
     }
 
     async fn shutdown(&self) -> McpResult<()> {
+        Ok(())
+    }
+}
+
+/// Real MCP Legacy HTTP+SSE JSON-RPC 2.0 transport (e.g., Yakit `http://127.0.0.1:11432/sse`):
+/// 1. Opens persistent `GET <sse_url>` (`Accept: text/event-stream`).
+/// 2. Receives `event: endpoint` with session POST URL and validates same-origin via ARTEX guard.
+/// 3. Sends JSON-RPC requests via `POST <post_url>` and correlates responses streamed back on `event: message`.
+pub struct SseMcpTransport {
+    post_http: Client,
+    post_url: String,
+    headers: BTreeMap<String, String>,
+    next_id: Mutex<u64>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>>,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    timeout_secs: u64,
+}
+
+impl SseMcpTransport {
+    pub async fn connect_with_headers(
+        sse_url: impl Into<String>,
+        headers: &BTreeMap<String, String>,
+        timeout_secs: u64,
+    ) -> McpResult<Self> {
+        let base_url = sse_url.into();
+        let trimmed = base_url.trim();
+        if trimmed.is_empty() {
+            return Err(McpError::Config("SSE MCP url cannot be empty".to_string()));
+        }
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| McpError::Config(format!("invalid SSE MCP url `{base_url}`: {e}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(McpError::Config(format!(
+                "unsupported SSE MCP scheme `{}`",
+                parsed.scheme()
+            )));
+        }
+
+        // Stream client has NO total request timeout (SSE stays open), only connect timeout.
+        let stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(timeout_secs.clamp(3, 15)))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let post_http = Client::builder()
+            .timeout(Duration::from_secs(timeout_secs.max(5)))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+
+        let mut get_req = stream_http
+            .get(parsed.as_str())
+            .header("Accept", "text/event-stream")
+            .header("Cache-Control", "no-cache");
+        for (k, v) in headers {
+            if !k.trim().is_empty() {
+                get_req = get_req.header(k.trim(), v.trim());
+            }
+        }
+        let mut resp = tokio::time::timeout(
+            Duration::from_secs(timeout_secs.clamp(5, 20)),
+            get_req.send(),
+        )
+        .await
+        .map_err(|_| McpError::Timeout(timeout_secs.clamp(5, 20)))??;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(McpError::Transport(format!(
+                "SSE MCP {} returned status {}: {}",
+                parsed, status, body
+            )));
+        }
+
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_pump = Arc::clone(&pending);
+        let base_for_pump = parsed.to_string();
+        let (ep_tx, ep_rx) = oneshot::channel::<Result<String, String>>();
+
+        let reader_task = tokio::spawn(async move {
+            let mut ep_tx = Some(ep_tx);
+            let mut raw_buf = String::new();
+            let mut event_name = String::new();
+            let mut data_lines: Vec<String> = Vec::new();
+
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        raw_buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(nl_idx) = raw_buf.find('\n') {
+                            let line = raw_buf[..nl_idx].trim_end_matches('\r').to_string();
+                            raw_buf.drain(..=nl_idx);
+
+                            if line.is_empty() {
+                                if !data_lines.is_empty() {
+                                    let payload = data_lines.join("\n");
+                                    let ev = event_name.trim().to_ascii_lowercase();
+                                    let trimmed_payload = payload.trim();
+
+                                    if ev == "endpoint"
+                                        || (ep_tx.is_some()
+                                            && !trimmed_payload.starts_with('{')
+                                            && (trimmed_payload.starts_with("http://")
+                                                || trimmed_payload.starts_with("https://")
+                                                || trimmed_payload.starts_with('/')))
+                                    {
+                                        if let Some(tx) = ep_tx.take() {
+                                            let validated = validate_sse_endpoint_origin(
+                                                &base_for_pump,
+                                                trimmed_payload,
+                                            )
+                                            .map_err(|e| e.to_string());
+                                            let _ = tx.send(validated);
+                                        }
+                                    } else if trimmed_payload.starts_with('{') {
+                                        if let Ok(rpc_resp) =
+                                            serde_json::from_str::<JsonRpcResponse>(trimmed_payload)
+                                        {
+                                            if let Some(id) = rpc_resp.id {
+                                                let tx_opt =
+                                                    pending_pump.lock().await.remove(&id);
+                                                if let Some(tx) = tx_opt {
+                                                    let _ = tx.send(rpc_resp);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    data_lines.clear();
+                                }
+                                event_name.clear();
+                            } else if let Some(rest) = line.strip_prefix("event:") {
+                                event_name = rest.trim().to_string();
+                            } else if let Some(rest) = line.strip_prefix("data:") {
+                                data_lines.push(rest.trim_start().to_string());
+                            }
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        if let Some(tx) = ep_tx.take() {
+                            let _ = tx.send(Err(
+                                "SSE stream closed before sending endpoint event".to_string(),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        let post_url = match tokio::time::timeout(
+            Duration::from_secs(timeout_secs.clamp(5, 15)),
+            ep_rx,
+        )
+        .await
+        {
+            Ok(Ok(Ok(url))) => url,
+            Ok(Ok(Err(err_msg))) => {
+                reader_task.abort();
+                return Err(McpError::Config(err_msg));
+            }
+            Ok(Err(_)) => {
+                reader_task.abort();
+                return Err(McpError::Transport(
+                    "SSE endpoint handshake channel closed".to_string(),
+                ));
+            }
+            Err(_) => {
+                reader_task.abort();
+                return Err(McpError::Timeout(timeout_secs.clamp(5, 15)));
+            }
+        };
+
+        Ok(Self {
+            post_http,
+            post_url,
+            headers: headers.clone(),
+            next_id: Mutex::new(1),
+            pending,
+            reader_task: Mutex::new(Some(reader_task)),
+            timeout_secs: timeout_secs.max(5),
+        })
+    }
+}
+
+#[async_trait]
+impl McpTransport for SseMcpTransport {
+    async fn request(&self, method: &str, params: Option<Value>) -> McpResult<Value> {
+        let id = {
+            let mut guard = self.next_id.lock().await;
+            let current = *guard;
+            *guard += 1;
+            current
+        };
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+
+        let req = JsonRpcRequest::new(id, method, params);
+        let mut builder = self.post_http.post(&self.post_url);
+        for (k, v) in &self.headers {
+            if !k.trim().is_empty() {
+                builder = builder.header(k.trim(), v.trim());
+            }
+        }
+        let resp = match builder.json(&req).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                self.pending.lock().await.remove(&id);
+                return Err(e.into());
+            }
+        };
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            self.pending.lock().await.remove(&id);
+            return Err(McpError::Transport(format!(
+                "SSE MCP POST {} returned status {}: {}",
+                self.post_url, status, body
+            )));
+        }
+
+        // Some hybrid servers return the JSON-RPC response inline in the 200 POST body
+        let trimmed = body.trim();
+        let rpc_resp = if trimmed.starts_with('{') {
+            if let Ok(inline_resp) = serde_json::from_str::<JsonRpcResponse>(trimmed) {
+                self.pending.lock().await.remove(&id);
+                inline_resp
+            } else {
+                tokio::time::timeout(Duration::from_secs(self.timeout_secs), rx)
+                    .await
+                    .map_err(|_| McpError::Timeout(self.timeout_secs))?
+                    .map_err(|_| {
+                        McpError::Transport("SSE stream closed before delivering JSON-RPC response".to_string())
+                    })?
+            }
+        } else {
+            tokio::time::timeout(Duration::from_secs(self.timeout_secs), rx)
+                .await
+                .map_err(|_| McpError::Timeout(self.timeout_secs))?
+                .map_err(|_| {
+                    McpError::Transport("SSE stream closed before delivering JSON-RPC response".to_string())
+                })?
+        };
+
+        if let Some(err) = rpc_resp.error {
+            return Err(McpError::RpcError {
+                code: err.code,
+                message: err.message,
+            });
+        }
+        Ok(rpc_resp.result.unwrap_or(Value::Null))
+    }
+
+    async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
+        let note = JsonRpcNotification::new(method, params);
+        let mut builder = self.post_http.post(&self.post_url);
+        for (k, v) in &self.headers {
+            if !k.trim().is_empty() {
+                builder = builder.header(k.trim(), v.trim());
+            }
+        }
+        let resp = builder.json(&note).send().await?;
+        if !resp.status().is_success() {
+            return Err(McpError::Transport(format!(
+                "SSE MCP notify {} returned status {}",
+                self.post_url,
+                resp.status()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> McpResult<()> {
+        if let Some(handle) = self.reader_task.lock().await.take() {
+            handle.abort();
+        }
         Ok(())
     }
 }

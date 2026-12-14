@@ -440,8 +440,19 @@ export const RightDrawer: React.FC<RightDrawerProps> = React.memo(({
           if (seenStepIds.has(item.id) && item.status === "running") continue;
           seenStepIds.add(item.id);
           const statusTag =
-            item.status === "error" || (item.exit_code != null && item.exit_code !== 0)
-              ? "ERR"
+            item.status === "error" ||
+            item.status === "failed" ||
+            item.status === "timed_out" ||
+            item.status === "cancelled" ||
+            item.status === "unknown" ||
+            (item.exit_code != null && item.exit_code !== 0)
+              ? item.status === "timed_out"
+                ? "TIMEOUT"
+                : item.status === "cancelled"
+                  ? "CANCEL"
+                  : item.status === "unknown"
+                    ? "UNKNOWN"
+                    : "ERR"
               : item.status === "running"
                 ? "RUN"
                 : "OK";
@@ -536,7 +547,13 @@ export const RightDrawer: React.FC<RightDrawerProps> = React.memo(({
     for (const st of executionSteps) {
       if (isNarrationNoise(st.title)) continue;
       const status: PlanStepEntry["status"] =
-        st.status === "error" || st.status === "blocked"
+        st.status === "error" ||
+        st.status === "failed" ||
+        st.status === "timed_out" ||
+        st.status === "cancelled" ||
+        st.status === "unknown" ||
+        st.status === "blocked" ||
+        (st.exit_code != null && st.exit_code !== 0)
           ? "error"
           : st.status === "running"
             ? "running"
@@ -1339,6 +1356,27 @@ export const RightDrawer: React.FC<RightDrawerProps> = React.memo(({
                             {sessionCapabilities.map((cap) => {
                               const meta = CAPABILITY_KIND_META[cap.kind] ?? CAPABILITY_KIND_META.endpoint;
                               const linkedNode = nodes.find((n) => n.capability_id === cap.id);
+                              const vState =
+                                cap.verification_state ??
+                                (cap.verified_by_jev && cap.jev_verdict_id
+                                  ? "jev_verified"
+                                  : cap.evidence_sha256
+                                    ? "artifact_readable"
+                                    : "reported");
+                              const vBadge =
+                                vState === "jev_verified"
+                                  ? { text: "JEV 已裁决", cls: "bg-emerald-500/20 text-emerald-200 border-emerald-500/40" }
+                                  : vState === "needs_reverify"
+                                    ? { text: "需重验", cls: "bg-rose-500/20 text-rose-200 border-rose-500/40" }
+                                    : vState === "artifact_readable"
+                                      ? { text: "证据可读", cls: "bg-sky-500/20 text-sky-200 border-sky-500/40" }
+                                      : { text: "已上报", cls: "bg-zinc-500/20 text-zinc-300 border-zinc-500/35" };
+                              const hashShort = cap.evidence_sha256
+                                ? ` · sha256:${cap.evidence_sha256.slice(0, 10)}`
+                                : "";
+                              const verdictShort = cap.jev_verdict_id
+                                ? ` · verdict:${cap.jev_verdict_id}`
+                                : "";
                               return (
                                 <button
                                   key={cap.id}
@@ -1350,11 +1388,16 @@ export const RightDrawer: React.FC<RightDrawerProps> = React.memo(({
                                       onOpenWorkspaceFile?.(cap.evidence_path);
                                     }
                                   }}
-                                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full border text-[11px] transition hover:brightness-110 max-w-full ${meta.cls}`}
-                                  title={`${meta.title} · 证据: ${cap.evidence_path}${cap.verified_by_jev ? " (JEV Verified)" : ""}`}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] transition hover:brightness-110 max-w-full ${meta.cls}`}
+                                  title={`${meta.title} · 状态: ${vBadge.text} · 证据: ${cap.evidence_path || "无"}${hashShort}${verdictShort}`}
                                 >
                                   <span>{meta.icon}</span>
                                   <span className="truncate">{cap.label}</span>
+                                  <span
+                                    className={`px-1.5 py-0 rounded-full border text-[9px] font-medium shrink-0 ${vBadge.cls}`}
+                                  >
+                                    {vBadge.text}
+                                  </span>
                                 </button>
                               );
                             })}
@@ -1402,8 +1445,34 @@ export const RightDrawer: React.FC<RightDrawerProps> = React.memo(({
                                   className="min-w-0 flex-1 text-left"
                                   title="点击同步高亮攻击图节点"
                                 >
-                                  <div className="text-[11.5px] font-semibold text-emerald-200 truncate">
-                                    {c.title}
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <span className="text-[11.5px] font-semibold text-emerald-200 truncate">
+                                      {c.title}
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0 rounded-full border text-[9px] shrink-0 ${
+                                        c.verification_state === "needs_reverify"
+                                          ? "bg-rose-500/20 border-rose-500/40 text-rose-200"
+                                          : c.verification_state === "jev_verified" || c.jev_verdict_id
+                                            ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-200"
+                                            : c.verification_state === "artifact_readable" || c.evidence_sha256
+                                              ? "bg-sky-500/20 border-sky-500/40 text-sky-200"
+                                              : "bg-zinc-500/20 border-zinc-500/35 text-zinc-300"
+                                      }`}
+                                      title={
+                                        c.evidence_sha256
+                                          ? `sha256:${c.evidence_sha256.slice(0, 12)}${c.jev_verdict_id ? ` · ${c.jev_verdict_id}` : ""}`
+                                          : undefined
+                                      }
+                                    >
+                                      {c.verification_state === "needs_reverify"
+                                        ? "需重验"
+                                        : c.verification_state === "jev_verified" || c.jev_verdict_id
+                                          ? "JEV 已裁决"
+                                          : c.verification_state === "artifact_readable" || c.evidence_sha256
+                                            ? "证据可读"
+                                            : "已上报"}
+                                    </span>
                                   </div>
                                   <div className="text-[10px] text-[var(--text-secondary)] line-clamp-2 mt-0.5">
                                     {c.summary}

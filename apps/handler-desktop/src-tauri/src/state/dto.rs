@@ -68,6 +68,10 @@ pub struct AgentDispatchResultDto {
     pub used_live_cli: bool,
     #[serde(default)]
     pub steps: Vec<StepStreamItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_outcome: Option<handler_core::LaneOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_record: Option<handler_core::ProcessTerminationRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +177,8 @@ pub struct ExternalAgentStatusDto {
     pub config_path: Option<String>,
     #[serde(default)]
     pub install_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_matrix: Option<handler_core::ExternalAgentCapabilityMatrix>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,6 +437,12 @@ pub struct RoutingGroupMemberInput {
     pub specialties: Vec<String>,
     #[serde(default)]
     pub quota_limit: Option<u64>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub weight: Option<u32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 fn default_member_ctx() -> usize {
@@ -979,13 +991,17 @@ pub struct BackgroundTaskDto {
     pub title: String,
     pub kind: String, // "shell" | "subagent" | "mcp" | "docker"
     pub command: String,
-    pub status: String, // "running" | "completed" | "stopped" | "failed"
+    pub status: String, // "running" | "stopping" | "completed" | "stopped" | "failed" | "timed_out" | "unknown"
     pub output_preview: String,
     pub log_path: Option<String>,
     pub exit_code: Option<i32>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

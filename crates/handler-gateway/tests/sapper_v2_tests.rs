@@ -79,14 +79,14 @@ fn anthropic_openai_translation_round_trip_and_env_isolation() {
 
     let clean = build_isolated_env_map(
         &inherited,
-        &IsolatedWorkerEnvSpec {
-            gateway_base_url: "http://127.0.0.1:6520".to_string(),
-            gateway_token: "handler-local-token".to_string(),
-            run_id: "orch_1".to_string(),
-            task_id: "task_1".to_string(),
-            dispatch_id: "disp_1".to_string(),
-            cli_command: "handler-cli".to_string(),
-        },
+        &IsolatedWorkerEnvSpec::with_defaults(
+            "http://127.0.0.1:6520",
+            "handler-local-token",
+            "orch_1",
+            "task_1",
+            "disp_1",
+            "handler-cli",
+        ),
     );
     assert!(!clean.contains_key("CLAUDE_CODE_USE_BEDROCK"));
     assert!(!clean.contains_key("OPENAI_ORG_ID"));
@@ -148,14 +148,11 @@ async fn sapper_v2_post_v1_messages_bridges_and_masks_private_ips() {
                 model: "gpt-mock".to_string(),
                 max_ctx: 128000,
                 max_output_tokens: 4096,
-                adapter: None,
-                exec_env: None,
-                max_concurrency: None,
-                specialties: vec![],
-                quota_limit: None,
                 priority: Some(1),
-                api_key_ref: None,
+                enabled: true,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
 
@@ -263,14 +260,11 @@ async fn responses_bridge_handles_created_at_tool_calls_and_sse_stream() {
                 model: "gpt-mock".to_string(),
                 max_ctx: 128000,
                 max_output_tokens: 4096,
-                adapter: None,
-                exec_env: None,
-                max_concurrency: None,
-                specialties: vec![],
-                quota_limit: None,
                 priority: Some(1),
-                api_key_ref: None,
+                enabled: true,
+                ..Default::default()
             }],
+            ..Default::default()
         },
     );
     let gw_state = Arc::new(

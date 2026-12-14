@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::builtin::BuiltinMcpServer;
 use crate::error::{McpError, McpResult};
 use crate::protocol::{ListToolsResult, McpCallOutput, McpCallResult, NamespacedTool};
-use crate::transport::{HttpMcpTransport, McpTransport, StdioMcpTransport};
+use crate::transport::{HttpMcpTransport, McpTransport, SseMcpTransport, StdioMcpTransport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,15 +131,32 @@ impl McpHub {
                     .await
                     .map(|t| Box::new(t) as Box<dyn McpTransport>)
                 }
-                "http" | "streamable_http" | "sse" => {
+                "sse" => {
+                    let url = cfg.url.as_deref().ok_or_else(|| {
+                        McpError::Config(format!(
+                            "sse MCP server '{}' is missing 'url'",
+                            cfg.name
+                        ))
+                    })?;
+                    SseMcpTransport::connect_with_headers(url, &cfg.headers, timeout_secs)
+                        .await
+                        .map(|t| Box::new(t) as Box<dyn McpTransport>)
+                }
+                "http" | "streamable_http" => {
                     let url = cfg.url.as_deref().ok_or_else(|| {
                         McpError::Config(format!(
                             "http MCP server '{}' is missing 'url'",
                             cfg.name
                         ))
                     })?;
-                    HttpMcpTransport::new_with_headers(url, &cfg.headers, timeout_secs)
-                        .map(|t| Box::new(t) as Box<dyn McpTransport>)
+                    if url.trim_end_matches('/').ends_with("/sse") {
+                        SseMcpTransport::connect_with_headers(url, &cfg.headers, timeout_secs)
+                            .await
+                            .map(|t| Box::new(t) as Box<dyn McpTransport>)
+                    } else {
+                        HttpMcpTransport::new_with_headers(url, &cfg.headers, timeout_secs)
+                            .map(|t| Box::new(t) as Box<dyn McpTransport>)
+                    }
                 }
                 other => {
                     return Err(McpError::Config(format!(

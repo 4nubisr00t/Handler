@@ -36,7 +36,25 @@ pub struct McpServerV2Record {
     pub allowed_agents: Vec<String>,
     pub last_probe_status: Option<String>, // "ok" | "host_app_stopped" | "error"
     pub last_tool_count: i64,
+    #[serde(default)]
+    pub last_tools: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default = "default_mcp_startup_timeout")]
+    pub startup_timeout_secs: i64,
+    #[serde(default)]
+    pub docker_image: Option<String>,
+    #[serde(default = "default_mcp_runtime_mode")]
+    pub runtime_mode: String, // "native" | "docker"
     pub updated_at: i64,
+}
+
+fn default_mcp_startup_timeout() -> i64 {
+    60
+}
+
+fn default_mcp_runtime_mode() -> String {
+    "native".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +97,11 @@ pub fn default_builtin_mcp_servers_v2() -> Vec<McpServerV2Record> {
             allowed_agents: vec!["*".to_string()],
             last_probe_status: Some("ok".to_string()),
             last_tool_count: 9,
+            last_tools: Vec::new(),
+            notes: "Rust 原生漏洞情报（NVD/EPSS/KEV/OSV + 24h SQLite 缓存）".to_string(),
+            startup_timeout_secs: 60,
+            docker_image: None,
+            runtime_mode: "native".to_string(),
             updated_at: now,
         },
         McpServerV2Record {
@@ -94,6 +117,11 @@ pub fn default_builtin_mcp_servers_v2() -> Vec<McpServerV2Record> {
             allowed_agents: vec!["*".to_string()],
             last_probe_status: Some("ok".to_string()),
             last_tool_count: 6,
+            last_tools: Vec::new(),
+            notes: "5 文件夹离线知识库 + FTS5 全文检索与 CRUD".to_string(),
+            startup_timeout_secs: 60,
+            docker_image: None,
+            runtime_mode: "native".to_string(),
             updated_at: now,
         },
         McpServerV2Record {
@@ -109,6 +137,31 @@ pub fn default_builtin_mcp_servers_v2() -> Vec<McpServerV2Record> {
             allowed_agents: vec!["*".to_string()],
             last_probe_status: Some("ok".to_string()),
             last_tool_count: 6,
+            last_tools: Vec::new(),
+            notes: "容器工作台与隔离渗透环境管理".to_string(),
+            startup_timeout_secs: 60,
+            docker_image: None,
+            runtime_mode: "native".to_string(),
+            updated_at: now,
+        },
+        McpServerV2Record {
+            id: "kali-mcp".to_string(),
+            name: "kali-mcp".to_string(),
+            source: "builtin".to_string(),
+            transport: "builtin_rust".to_string(),
+            command_or_url: "builtin://kali_mcp".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            enabled: true,
+            host_app_path: None,
+            allowed_agents: vec!["*".to_string()],
+            last_probe_status: Some("ok".to_string()),
+            last_tool_count: 15,
+            last_tools: Vec::new(),
+            notes: "Handler 原生 Rust Kali 15 工具总线（绑定 HostExecContext 与 PermissionCeiling，取代重复 codex-kali-mcp）".to_string(),
+            startup_timeout_secs: 60,
+            docker_image: None,
+            runtime_mode: "native".to_string(),
             updated_at: now,
         },
     ]
@@ -299,10 +352,12 @@ impl GraphStore {
             let env_json = serde_json::to_string(&rec.env).unwrap_or_else(|_| "{}".to_string());
             let allowed_json = serde_json::to_string(&rec.allowed_agents)
                 .unwrap_or_else(|_| "[\"*\"]".to_string());
+            let last_tools_json =
+                serde_json::to_string(&rec.last_tools).unwrap_or_else(|_| "[]".to_string());
             let n = self.conn().execute(
                 "INSERT OR IGNORE INTO mcp_servers_v2
-                    (id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    (id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, last_tools_json, notes, startup_timeout_secs, docker_image, runtime_mode, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     rec.id,
                     rec.name,
@@ -316,6 +371,11 @@ impl GraphStore {
                     allowed_json,
                     rec.last_probe_status,
                     rec.last_tool_count,
+                    last_tools_json,
+                    rec.notes,
+                    rec.startup_timeout_secs.max(5),
+                    rec.docker_image,
+                    if rec.runtime_mode.is_empty() { "native" } else { &rec.runtime_mode },
                     rec.updated_at,
                 ],
             )?;
@@ -326,7 +386,7 @@ impl GraphStore {
 
     pub fn list_mcp_servers_v2(&self) -> StoreResult<Vec<McpServerV2Record>> {
         let mut stmt = self.conn().prepare(
-            "SELECT id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, updated_at
+            "SELECT id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, notes, startup_timeout_secs, docker_image, runtime_mode, updated_at, last_tools_json
              FROM mcp_servers_v2
              ORDER BY CASE source WHEN 'builtin' THEN 0 WHEN 'discover' THEN 1 ELSE 2 END, name ASC",
         )?;
@@ -342,7 +402,7 @@ impl GraphStore {
         let row = self
             .conn()
             .query_row(
-                "SELECT id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, updated_at
+                "SELECT id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, notes, startup_timeout_secs, docker_image, runtime_mode, updated_at, last_tools_json
                  FROM mcp_servers_v2 WHERE id = ?1 OR name = ?1 LIMIT 1",
                 params![id_or_name],
                 map_mcp_v2_row,
@@ -361,10 +421,12 @@ impl GraphStore {
         let env_json = serde_json::to_string(&rec.env).unwrap_or_else(|_| "{}".to_string());
         let allowed_json = serde_json::to_string(&rec.allowed_agents)
             .unwrap_or_else(|_| "[\"*\"]".to_string());
+        let last_tools_json =
+            serde_json::to_string(&rec.last_tools).unwrap_or_else(|_| "[]".to_string());
         self.conn().execute(
             "INSERT INTO mcp_servers_v2
-                (id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                (id, name, source, transport, command_or_url, args_json, env_json, enabled, host_app_path, allowed_agents_json, last_probe_status, last_tool_count, last_tools_json, notes, startup_timeout_secs, docker_image, runtime_mode, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 source = excluded.source,
@@ -377,6 +439,11 @@ impl GraphStore {
                 allowed_agents_json = excluded.allowed_agents_json,
                 last_probe_status = excluded.last_probe_status,
                 last_tool_count = excluded.last_tool_count,
+                last_tools_json = excluded.last_tools_json,
+                notes = excluded.notes,
+                startup_timeout_secs = excluded.startup_timeout_secs,
+                docker_image = excluded.docker_image,
+                runtime_mode = excluded.runtime_mode,
                 updated_at = excluded.updated_at",
             params![
                 rec.id,
@@ -391,6 +458,11 @@ impl GraphStore {
                 allowed_json,
                 rec.last_probe_status,
                 rec.last_tool_count,
+                last_tools_json,
+                rec.notes,
+                rec.startup_timeout_secs.max(5),
+                rec.docker_image,
+                if rec.runtime_mode.is_empty() { "native" } else { &rec.runtime_mode },
                 now,
             ],
         )?;
@@ -431,6 +503,21 @@ impl GraphStore {
         let n = self.conn().execute(
             "UPDATE mcp_servers_v2 SET last_probe_status = ?1, last_tool_count = ?2, updated_at = ?3 WHERE id = ?4 OR name = ?4",
             params![status, tool_count, now, id_or_name],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn update_mcp_server_v2_probe_with_tools(
+        &self,
+        id_or_name: &str,
+        status: &str,
+        tools: &[String],
+    ) -> StoreResult<bool> {
+        let now = Utc::now().timestamp();
+        let tools_json = serde_json::to_string(tools).unwrap_or_else(|_| "[]".to_string());
+        let n = self.conn().execute(
+            "UPDATE mcp_servers_v2 SET last_probe_status = ?1, last_tool_count = ?2, last_tools_json = ?3, updated_at = ?4 WHERE id = ?5 OR name = ?5",
+            params![status, tools.len() as i64, tools_json, now, id_or_name],
         )?;
         Ok(n > 0)
     }
@@ -553,6 +640,9 @@ fn map_mcp_v2_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerV2Record> 
     let args_raw: String = r.get(5)?;
     let env_raw: String = r.get(6)?;
     let allowed_raw: String = r.get(9)?;
+    let last_tools_raw: String = r
+        .get::<_, Option<String>>(17)?
+        .unwrap_or_else(|| "[]".to_string());
     Ok(McpServerV2Record {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -566,6 +656,13 @@ fn map_mcp_v2_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpServerV2Record> 
         allowed_agents: serde_json::from_str(&allowed_raw).unwrap_or_else(|_| vec!["*".to_string()]),
         last_probe_status: r.get(10)?,
         last_tool_count: r.get::<_, Option<i64>>(11)?.unwrap_or(0),
-        updated_at: r.get(12)?,
+        last_tools: serde_json::from_str(&last_tools_raw).unwrap_or_default(),
+        notes: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        startup_timeout_secs: r.get::<_, Option<i64>>(13)?.unwrap_or(60),
+        docker_image: r.get(14)?,
+        runtime_mode: r
+            .get::<_, Option<String>>(15)?
+            .unwrap_or_else(|| "native".to_string()),
+        updated_at: r.get(16)?,
     })
 }

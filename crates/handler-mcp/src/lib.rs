@@ -8,6 +8,7 @@ pub mod kali_server;
 pub mod kb_server;
 pub mod memory_server;
 pub mod protocol;
+pub mod security_mcp_servers;
 pub mod transport;
 
 pub use builtin::{text_err, text_ok, BuiltinMcpServer};
@@ -32,10 +33,15 @@ pub use kb_server::{
     KnowledgeBaseMcpServer, KB_CATEGORIES,
 };
 pub use memory_server::MemoryMcpServer;
+pub use security_mcp_servers::{
+    AigMcpServer, CloudAuditMcpServer, JadxMcpServer, OsintMcpServer, SemgrepMcpServer,
+    TrivyMcpServer,
+};
 pub use protocol::{
     JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, ListToolsResult,
     McpCallOutput, McpCallResult, McpContentItem, McpToolInfo, NamespacedTool,
 };
 pub use transport::{
-    validate_sse_endpoint_origin, HttpMcpTransport, McpTransport, StdioMcpTransport,
+    validate_sse_endpoint_origin, HttpMcpTransport, McpTransport, SseMcpTransport,
+    StdioMcpTransport,
 };

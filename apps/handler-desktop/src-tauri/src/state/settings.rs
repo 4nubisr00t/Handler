@@ -246,6 +246,13 @@ impl DesktopState {
                     quota_limit: m.quota_limit,
                     priority: None,
                     api_key_ref: None,
+                    role: m
+                        .role
+                        .as_deref()
+                        .and_then(handler_core::RouteMemberRole::parse)
+                        .unwrap_or_default(),
+                    weight: m.weight.unwrap_or(100),
+                    enabled: m.enabled.unwrap_or(true),
                 }
             })
             .collect();
@@ -253,8 +260,11 @@ impl DesktopState {
             anyhow::bail!("routing group '{clean_name}' must contain at least 1 member");
         }
 
+        let is_builtin = handler_core::is_builtin_route_group(&clean_name);
         let group_cfg = AgentGroupConfig {
             strategy: parsed.as_str().to_string(),
+            display_name: None,
+            is_builtin,
             members,
         };
         let mut next_cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -269,9 +279,26 @@ impl DesktopState {
         Ok(self.gateway.router.list_group_telemetry())
     }
 
+    /// Deletes a custom routing group, OR resets a built-in core routing group (`legion` / `judge` / `local`)
+    /// back to its default configuration (`design-v0-6-5.md` §4.2 — built-in groups cannot be physically deleted).
     pub fn delete_routing_group(&self, group_name: &str) -> anyhow::Result<Vec<GroupTelemetry>> {
         let clean_name = group_name.trim();
         let mut next_cfg = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if handler_core::is_builtin_route_group(clean_name) {
+            if let Some(default_grp) =
+                handler_core::default_builtin_route_group(clean_name, &next_cfg.providers)
+            {
+                next_cfg
+                    .agent_groups
+                    .insert(clean_name.to_string(), default_grp.clone());
+                self.persist_config_snapshot(&next_cfg)?;
+                self.gateway
+                    .router
+                    .upsert_group(clean_name, &default_grp, &next_cfg.providers);
+                *self.config.lock().unwrap_or_else(|e| e.into_inner()) = next_cfg;
+                return Ok(self.gateway.router.list_group_telemetry());
+            }
+        }
         if next_cfg.agent_groups.remove(clean_name).is_none() {
             anyhow::bail!("agent group '{clean_name}' not found");
         }
@@ -921,10 +948,12 @@ impl DesktopState {
         }
     }
 
-    /// `PreToolUse` Track-B permission gate (`design-v0-6-1.md` §2.1):
-    /// - `Turbo`: skips pre-execution human blocking (except explicit `AskUserQuestion`); Track A post-execution JEV remains ON.
-    /// - `JevAutoJudge`: asks JEV judge first (15s timeout); Safe/In-Scope auto-approves, High-Risk/Out-of-Scope/Timeout degrades to human popup.
-    /// - `RequestReview`: blocks and emits `handler://permission-requested` for human approval.
+    /// `PreToolUse` Track-B permission gate with end-to-end `PermissionCeiling` enforcement (`H-07`):
+    /// - `ReadOnly`: strictly forbids writes/commands/network-active/external-CLI; never escalatable.
+    /// - `RequestReview`: blocks and emits `handler://permission-requested` for human approval;
+    ///   if the desktop window handle / approval UI is unavailable, returns `Err("Denied(ApprovalUiUnavailable): ...")` — NEVER auto-approves!
+    /// - `JevAuto`: asks JEV judge first (15s timeout); High-Risk/Out-of-Scope/Timeout degrades to human popup (and denies if UI unavailable).
+    /// - `Turbo`: skips pre-execution human blocking within workspace scope (Track A post-execution JEV remains ON).
     pub async fn request_tool_permission(
         &self,
         run_id: &str,
@@ -933,10 +962,59 @@ impl DesktopState {
         preview: &str,
         reason: &str,
     ) -> Result<(), String> {
-        let is_user_question = tool_name == "AskUserQuestion";
-        let guard_mode = self.get_effective_jev_guard_mode(run_id);
+        let ceiling =
+            handler_core::PermissionCeiling::from_jev_guard_mode(self.get_effective_jev_guard_mode(run_id));
+        self.request_tool_permission_with_ceiling(
+            run_id,
+            tool_name,
+            scope_key,
+            preview,
+            reason,
+            ceiling,
+            None,
+            None,
+        )
+        .await
+    }
 
-        if !is_user_question && guard_mode == handler_core::JevGuardMode::Turbo {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn request_tool_permission_with_ceiling(
+        &self,
+        run_id: &str,
+        tool_name: &str,
+        scope_key: &str,
+        preview: &str,
+        reason: &str,
+        ceiling: handler_core::PermissionCeiling,
+        target_path: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> Result<(), String> {
+        let is_user_question = tool_name == "AskUserQuestion";
+        let category = handler_core::classify_tool_action_category(tool_name);
+        let ceiling_decision = ceiling.evaluate_action(category, target_path, workspace_root);
+        let safe_reason = handler_core::redact_sensitive_for_log(reason);
+        tracing::info!(
+            run_id = %run_id,
+            tool = %tool_name,
+            ceiling = %ceiling.as_str(),
+            allowed = ceiling_decision.allowed,
+            requires_approval = ceiling_decision.requires_approval,
+            reason = %safe_reason,
+            "permission_ceiling_evaluation"
+        );
+
+        if !is_user_question && !ceiling_decision.allowed {
+            return Err(format!(
+                "Denied({}): {}",
+                ceiling_decision
+                    .denied_code
+                    .as_deref()
+                    .unwrap_or("PERMISSION_CEILING_DENIED"),
+                ceiling_decision.reason
+            ));
+        }
+
+        if !is_user_question && !ceiling_decision.requires_approval {
             return Ok(());
         }
 
@@ -949,7 +1027,7 @@ impl DesktopState {
         }
 
         let mut effective_reason = reason.to_string();
-        if !is_user_question && guard_mode == handler_core::JevGuardMode::JevAutoJudge {
+        if !is_user_question && ceiling == handler_core::PermissionCeiling::JevAuto {
             match self.evaluate_pre_tool_with_jev(tool_name, preview, reason).await {
                 Ok(_approved_note) => return Ok(()),
                 Err(degrade_reason) => {
@@ -960,8 +1038,11 @@ impl DesktopState {
 
         let app_opt = crate::state::lock_or_recover(&self.app_handle).clone();
         let Some(app) = app_opt else {
-            // Headless / test environment without Tauri GUI window: proceed cleanly
-            return Ok(());
+            // H-07 hard rule: missing desktop approval UI handle MUST NEVER default to Approved!
+            return Err(format!(
+                "Denied(ApprovalUiUnavailable): 缺失桌面审批窗口句柄，禁止在无审批交互条件下放行 `{tool_name}`（当前权限上限：{}）。",
+                ceiling.as_str()
+            ));
         };
         let request_id = format!("perm_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -975,7 +1056,7 @@ impl DesktopState {
                 },
             );
         }
-        let _ = app.emit(
+        if let Err(emit_err) = app.emit(
             "handler://permission-requested",
             crate::state::PermissionRequestEvent {
                 request_id: request_id.clone(),
@@ -984,7 +1065,13 @@ impl DesktopState {
                 preview: preview.to_string(),
                 reason: effective_reason,
             },
-        );
+        ) {
+            let mut guard = crate::state::lock_or_recover(&self.pending_permissions);
+            guard.remove(&request_id);
+            return Err(format!(
+                "Denied(ApprovalUiUnavailable): 审批弹窗事件投递失败 ({emit_err})，已拒绝执行 `{tool_name}`。"
+            ));
+        }
         let decision = match tokio::time::timeout(Duration::from_secs(120), rx).await {
             Ok(Ok(d)) => d,
             _ => {

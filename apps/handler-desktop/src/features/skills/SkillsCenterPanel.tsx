@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -109,17 +109,19 @@ export const SkillsCenterPanel: React.FC<SkillsCenterPanelProps> = ({
   const [shError, setShError] = useState<string | null>(null);
   const [shInstallingId, setShInstallingId] = useState<string | null>(null);
 
+  // Fetch full unfiltered catalog once (and on explicit mutations) so switching sidebar
+  // categories / filters / search executes instantaneously (<1ms) in client-side useMemo.
   const reload = useCallback(async () => {
     setLoading(true);
     try {
       const res = await skillsList({
-        query: query.trim() || null,
-        category: category === "all" ? null : category,
-        stage: stage === "all" ? null : stage,
-        envFilter: envFilter === "all" ? null : envFilter,
-        installedOnly: scope === "installed",
-        featuredOnly: scope === "featured",
-        offlineOnly,
+        query: null,
+        category: null,
+        stage: null,
+        envFilter: null,
+        installedOnly: false,
+        featuredOnly: false,
+        offlineOnly: false,
       });
       setData(res);
     } catch (err) {
@@ -127,14 +129,33 @@ export const SkillsCenterPanel: React.FC<SkillsCenterPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [query, category, stage, envFilter, scope, offlineOnly, onStatusToast]);
+  }, [onStatusToast]);
 
   useEffect(() => {
-    const t = window.setTimeout(() => {
-      void reload();
-    }, 100);
-    return () => window.clearTimeout(t);
+    void reload();
   }, [reload]);
+
+  const filteredItems = useMemo(() => {
+    const all = data?.items ?? [];
+    const q = query.trim().toLowerCase();
+    return all.filter((item) => {
+      if (scope === "installed" && !item.installed) return false;
+      if (scope === "featured" && !item.featured) return false;
+      if (category !== "all" && item.category !== category) return false;
+      if (stage !== "all" && !(item.stages ?? []).some((s) => s.toLowerCase() === stage.toLowerCase())) {
+        return false;
+      }
+      if (envFilter !== "all" && !(item.os_support ?? []).some((o) => o.toLowerCase() === envFilter.toLowerCase())) {
+        return false;
+      }
+      if (offlineOnly && !item.offline_ready) return false;
+      if (q) {
+        const hay = `${item.slug} ${item.title} ${item.summary} ${item.author} ${item.category} ${(item.triggers ?? []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [data, scope, category, stage, envFilter, offlineOnly, query]);
 
   const runSkillsShSearch = useCallback(
     async (kw: string) => {
@@ -585,7 +606,7 @@ export const SkillsCenterPanel: React.FC<SkillsCenterPanelProps> = ({
                 <span>离线单兵就绪</span>
               </button>
               <span className="text-[11px] text-[var(--text-muted)] pl-1">
-                {loading ? "加载中..." : `${data?.items.length ?? 0} 项匹配`}
+                {loading && !data ? "加载中..." : `${filteredItems.length} 项匹配`}
               </span>
             </div>
 
@@ -606,7 +627,7 @@ export const SkillsCenterPanel: React.FC<SkillsCenterPanelProps> = ({
 
           {/* 3-Column Skill Card Grid (Figure 2 Layout) */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {(data?.items ?? []).map((item) => {
+            {filteredItems.map((item) => {
               const catIcon =
                 SKILL_CATEGORY_ICON_MAP[item.category] || (
                   <Sparkles className="w-4 h-4 shrink-0" />
@@ -719,7 +740,7 @@ export const SkillsCenterPanel: React.FC<SkillsCenterPanelProps> = ({
             })}
           </div>
 
-          {!loading && (data?.items.length ?? 0) === 0 && (
+          {!loading && filteredItems.length === 0 && (
             <div className="py-16 text-center rounded-2xl border border-dashed border-[var(--border-subtle)] text-xs text-[var(--text-muted)]">
               当前筛选条件下暂无匹配技能，试试清空关键词或前往左侧「skills.sh 商店」在线检索。
             </div>

@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod error;
+pub mod orchestrator;
 pub mod pty_channel;
 pub mod scheduler;
 pub mod types;
@@ -11,6 +12,12 @@ pub use adapter::{
     AgentAdapter, CyberStrikeAdapter, NativeStrataAdapter, PtyCliAdapter,
 };
 pub use error::{SwarmError, SwarmResult};
+pub use orchestrator::{
+    replay_canonical_events, AgentInboxMessage, AgentSessionState, AgentTurn, AgentTurnContext,
+    AgentTurnExecutor, AgentTurnFuture, AgentTurnResult, CanonicalOrchestratorEvent, CliEventSink,
+    ManagedAgentSnapshot, OrchestratorEventSink, RecordingEventSink, SpawnAgentRequest,
+    UnifiedSwarmOrchestrator, WaitMode,
+};
 pub use pty_channel::{run_host_pty, PtyCommandSpec, PtyExecutionResult};
 pub use scheduler::{
     MasterWorkerConfig, SwarmRunReport, SwarmScheduler, SwarmSchedulerConfig, SwarmTaskReport,

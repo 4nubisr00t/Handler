@@ -3,21 +3,18 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
   AlertTriangle,
-  BookOpen,
   Box,
   Check,
   ChevronDown,
   ChevronUp,
   Copy,
   Database,
+  Download,
   ExternalLink,
   FolderOpen,
   KeyRound,
   Loader2,
-  Plug,
   Plus,
-  Radar,
-  Shield,
   Sparkles,
   Trash2,
   X,
@@ -29,8 +26,9 @@ import {
   mcpInstallDiscover,
   mcpLibraryDelete,
   mcpLibraryProbe,
-  mcpLibrarySetAgents,
+  mcpLibrarySwitchDocker,
   mcpLibraryToggle,
+  mcpLibraryUpdate,
   mcpPreflightDiscover,
   mcpRouterToggle,
 } from "../api/bridge";
@@ -41,17 +39,9 @@ import type {
   McpLibraryItemDto,
   McpPreflightCheckDto,
 } from "../types/handler";
-import { AgentBrandIcon } from "./BrandIcons";
+import { McpBrandIcon } from "./BrandIcons";
 import { CapsuleSelect } from "./CapsuleSelect";
 import { CapsuleSwitch } from "./CapsuleSwitch";
-
-const ROUTABLE_EXTERNAL_AGENTS = [
-  { id: "claude", label: "Claude Code" },
-  { id: "codex", label: "Codex" },
-  { id: "grok", label: "Grok" },
-  { id: "cyberstrike", label: "CyberStrike" },
-  { id: "opencode", label: "OpenCode" },
-];
 
 interface McpBusPanelProps {
   egressLocked: boolean;
@@ -60,17 +50,80 @@ interface McpBusPanelProps {
   onStatusToast: (msg: string) => void;
 }
 
-const McpServerGlyph: React.FC<{ id: string }> = ({ id }) => {
-  const low = id.toLowerCase();
-  if (low.includes("cve")) return <Shield className="w-4 h-4 text-emerald-400 shrink-0" />;
-  if (low.includes("kb") || low.includes("知识"))
-    return <BookOpen className="w-4 h-4 text-sky-400 shrink-0" />;
-  if (low.includes("docker")) return <Box className="w-4 h-4 text-indigo-400 shrink-0" />;
-  if (low.includes("aig")) return <Sparkles className="w-4 h-4 text-cyan-400 shrink-0" />;
-  if (low.includes("kali") || low.includes("osint") || low.includes("yakit"))
-    return <Radar className="w-4 h-4 text-amber-400 shrink-0" />;
-  return <Plug className="w-4 h-4 text-sky-400 shrink-0" />;
-};
+type DetailTabMode = "form" | "json";
+type FormTransportKind = "stdio" | "streamable_http" | "sse" | "builtin_rust";
+
+interface EnvRow {
+  key: string;
+  value: string;
+}
+
+/** Splits a shell-like command line (respecting double/single quotes & Windows backslashes). */
+function parseCommandLine(input: string): { command: string; args: string[] } {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) tokens.push(current);
+  return {
+    command: tokens[0] ?? "",
+    args: tokens.slice(1),
+  };
+}
+
+function formatCommandLine(command: string, args: string[]): string {
+  const quoteIfNeeded = (tok: string) =>
+    /\s/.test(tok) && !(tok.startsWith('"') && tok.endsWith('"'))
+      ? `"${tok}"`
+      : tok;
+  return [command, ...args].filter(Boolean).map(quoteIfNeeded).join(" ");
+}
+
+function buildMcpJsonString(
+  name: string,
+  transport: FormTransportKind,
+  commandOrUrl: string,
+  args: string[],
+  env: Record<string, string>,
+  startupTimeout?: number | null,
+): string {
+  const serverKey = name.trim() || "mcp";
+  const body: Record<string, unknown> =
+    transport === "stdio" || transport === "builtin_rust"
+      ? {
+          type: transport === "builtin_rust" ? "builtin_rust" : "stdio",
+          command: commandOrUrl,
+          args,
+          env,
+        }
+      : {
+          type: transport === "sse" ? "sse" : "http",
+          url: commandOrUrl,
+          ...(Object.keys(env).length > 0 ? { env } : {}),
+        };
+  if (startupTimeout && startupTimeout !== 60) {
+    body.startup_timeout_sec = startupTimeout;
+  }
+  return JSON.stringify({ mcpServers: { [serverKey]: body } }, null, 2);
+}
 
 export const McpBusPanel: React.FC<McpBusPanelProps> = ({
   egressLocked,
@@ -82,15 +135,35 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [switchingDockerId, setSwitchingDockerId] = useState<string | null>(null);
   const [installingDiscoverId, setInstallingDiscoverId] = useState<string | null>(null);
+  const [discoverDockerChoice, setDiscoverDockerChoice] = useState<Record<string, boolean>>({});
   const [showLogsDrawer, setShowLogsDrawer] = useState<boolean>(false);
   const [showCveKeys, setShowCveKeys] = useState<boolean>(false);
   const [copiedEndpoint, setCopiedEndpoint] = useState<boolean>(false);
   const [busyRouter, setBusyRouter] = useState<boolean>(false);
+  const [dockerOfflineNotice, setDockerOfflineNotice] = useState<{
+    item: McpLibraryItemDto;
+    message: string;
+  } | null>(null);
 
   // Centered Confirmation Modals
   const [confirmDisableRouter, setConfirmDisableRouter] = useState<boolean>(false);
   const [confirmDeleteItem, setConfirmDeleteItem] = useState<McpLibraryItemDto | null>(null);
+
+  // Magpie-Style Detail / Edit Modal (Figure 5 & Figure 7)
+  const [detailItem, setDetailItem] = useState<McpLibraryItemDto | null>(null);
+  const [detailTab, setDetailTab] = useState<DetailTabMode>("form");
+  const [formName, setFormName] = useState("");
+  const [formNotes, setFormNotes] = useState("");
+  const [formTransport, setFormTransport] = useState<FormTransportKind>("stdio");
+  const [formCommandLine, setFormCommandLine] = useState("");
+  const [formUrl, setFormUrl] = useState("");
+  const [formEnvRows, setFormEnvRows] = useState<EnvRow[]>([]);
+  const [formTimeout, setFormTimeout] = useState<string>("");
+  const [jsonDraft, setJsonDraft] = useState<string>("");
+  const [jsonError, setJsonError] = useState<string | null>(null);
+  const [savingDetail, setSavingDetail] = useState<boolean>(false);
 
   // 3-Exit Pre-Flight Fallback Modal for Discover MCPs missing host app / runtime
   const [preflightModal, setPreflightModal] = useState<{
@@ -121,6 +194,230 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
     void reloadBus();
   }, [reloadBus]);
 
+  const openDetailModal = (item: McpLibraryItemDto) => {
+    setDetailItem(item);
+    setDetailTab("form");
+    setFormName(item.name);
+    setFormNotes(item.notes || "");
+    const normT: FormTransportKind =
+      item.transport === "sse"
+        ? "sse"
+        : item.transport === "streamable_http" || item.transport === "http"
+          ? "streamable_http"
+          : item.transport === "builtin_rust"
+            ? "builtin_rust"
+            : "stdio";
+    setFormTransport(normT);
+    const cmdLine = formatCommandLine(item.command_or_url, item.args || []);
+    setFormCommandLine(normT === "stdio" || normT === "builtin_rust" ? cmdLine : "");
+    setFormUrl(normT === "sse" || normT === "streamable_http" ? item.command_or_url : "");
+    const envEntries = Object.entries(item.env || {}).map(([key, value]) => ({ key, value }));
+    setFormEnvRows(envEntries);
+    const timeoutNum = item.startup_timeout_secs && item.startup_timeout_secs !== 60 ? String(item.startup_timeout_secs) : "";
+    setFormTimeout(timeoutNum);
+    setJsonDraft(
+      buildMcpJsonString(
+        item.name,
+        normT,
+        item.command_or_url,
+        item.args || [],
+        item.env || {},
+        item.startup_timeout_secs,
+      ),
+    );
+    setJsonError(null);
+  };
+
+  const envRowsToRecord = (rows: EnvRow[]): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const r of rows) {
+      const k = r.key.trim();
+      if (k) out[k] = r.value;
+    }
+    return out;
+  };
+
+  const switchDetailTab = (next: DetailTabMode) => {
+    if (next === detailTab) return;
+    if (next === "json") {
+      const envObj = envRowsToRecord(formEnvRows);
+      const parsedTimeout = formTimeout.trim() ? Number(formTimeout.trim()) : 60;
+      if (formTransport === "stdio" || formTransport === "builtin_rust") {
+        const { command, args } = parseCommandLine(formCommandLine);
+        setJsonDraft(buildMcpJsonString(formName, formTransport, command, args, envObj, parsedTimeout));
+      } else {
+        setJsonDraft(buildMcpJsonString(formName, formTransport, formUrl.trim(), [], envObj, parsedTimeout));
+      }
+      setJsonError(null);
+      setDetailTab("json");
+      return;
+    }
+    // Switching JSON -> Form: parse JSON back into form fields if valid
+    try {
+      const parsed = JSON.parse(jsonDraft);
+      const serversObj = parsed?.mcpServers ?? parsed;
+      const firstKey = Object.keys(serversObj || {})[0];
+      if (firstKey && typeof serversObj[firstKey] === "object") {
+        const cfg = serversObj[firstKey];
+        setFormName(firstKey);
+        const t = String(cfg.type || (cfg.url ? "http" : "stdio")).toLowerCase();
+        if (t === "sse") {
+          setFormTransport("sse");
+          setFormUrl(String(cfg.url || ""));
+        } else if (t === "http" || t === "streamable_http") {
+          setFormTransport("streamable_http");
+          setFormUrl(String(cfg.url || ""));
+        } else if (t === "builtin_rust") {
+          setFormTransport("builtin_rust");
+          setFormCommandLine(String(cfg.command || ""));
+        } else {
+          setFormTransport("stdio");
+          const c = String(cfg.command || "");
+          const a = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+          setFormCommandLine(formatCommandLine(c, a));
+        }
+        if (cfg.env && typeof cfg.env === "object") {
+          setFormEnvRows(
+            Object.entries(cfg.env).map(([key, value]) => ({
+              key,
+              value: String(value ?? ""),
+            })),
+          );
+        }
+        if (cfg.startup_timeout_sec || cfg.startupTimeout) {
+          setFormTimeout(String(cfg.startup_timeout_sec ?? cfg.startupTimeout));
+        }
+      }
+      setJsonError(null);
+      setDetailTab("form");
+    } catch (err) {
+      setJsonError(`JSON 解析失败，请先修正语法：${String(err)}`);
+    }
+  };
+
+  const handleSaveDetail = async () => {
+    if (!detailItem) return;
+    setSavingDetail(true);
+    setJsonError(null);
+    try {
+      let nextName = formName.trim();
+      let nextTransport: string = formTransport;
+      let nextCmdOrUrl = "";
+      let nextArgs: string[] = [];
+      let nextEnv = envRowsToRecord(formEnvRows);
+      let nextTimeout: number | null = formTimeout.trim()
+        ? Math.max(5, parseInt(formTimeout.trim(), 10) || 60)
+        : 60;
+
+      if (detailTab === "json") {
+        const parsed = JSON.parse(jsonDraft);
+        const serversObj = parsed?.mcpServers ?? parsed;
+        const firstKey = Object.keys(serversObj || {})[0];
+        if (!firstKey || typeof serversObj[firstKey] !== "object") {
+          throw new Error("JSON 需包含 mcpServers.<name> 对象");
+        }
+        const cfg = serversObj[firstKey];
+        nextName = firstKey;
+        const rawType = String(cfg.type || (cfg.url ? "http" : "stdio")).toLowerCase();
+        nextTransport =
+          rawType === "http"
+            ? "streamable_http"
+            : rawType === "sse"
+              ? "sse"
+              : rawType === "builtin_rust"
+                ? "builtin_rust"
+                : "stdio";
+        if (nextTransport === "stdio" || nextTransport === "builtin_rust") {
+          nextCmdOrUrl = String(cfg.command || "").trim();
+          nextArgs = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+        } else {
+          nextCmdOrUrl = String(cfg.url || "").trim();
+          nextArgs = [];
+        }
+        nextEnv = {};
+        if (cfg.env && typeof cfg.env === "object") {
+          for (const [k, v] of Object.entries(cfg.env)) {
+            if (k.trim()) nextEnv[k.trim()] = String(v ?? "");
+          }
+        }
+        if (cfg.startup_timeout_sec || cfg.startupTimeout) {
+          nextTimeout = Number(cfg.startup_timeout_sec ?? cfg.startupTimeout) || 60;
+        }
+      } else {
+        if (formTransport === "stdio" || formTransport === "builtin_rust") {
+          const parsedCmd = parseCommandLine(formCommandLine);
+          nextCmdOrUrl = parsedCmd.command;
+          nextArgs = parsedCmd.args;
+        } else {
+          nextCmdOrUrl = formUrl.trim();
+          nextArgs = [];
+        }
+      }
+
+      if (!nextName) throw new Error("名称不能为空");
+      if (!nextCmdOrUrl) throw new Error("命令或 URL 不能为空");
+
+      const updated = await mcpLibraryUpdate({
+        id: detailItem.id,
+        name: nextName,
+        notes: formNotes,
+        transport: nextTransport,
+        command_or_url: nextCmdOrUrl,
+        args: nextArgs,
+        env: nextEnv,
+        startup_timeout_secs: nextTimeout,
+        host_app_path: detailItem.host_app_path ?? null,
+        docker_image: detailItem.docker_image ?? null,
+        runtime_mode: detailItem.runtime_mode ?? "native",
+      });
+      setBus(updated);
+      await onRefreshBootstrap();
+      setDetailItem(null);
+      onStatusToast(`已保存 MCP「${nextName}」配置`);
+    } catch (err) {
+      const msg = String(err);
+      if (detailTab === "json") setJsonError(msg);
+      onStatusToast(`保存失败: ${msg}`);
+    } finally {
+      setSavingDetail(false);
+    }
+  };
+
+  const handleSwitchDocker = async (
+    item: McpLibraryItemDto,
+    useDocker: boolean,
+  ) => {
+    setSwitchingDockerId(item.id);
+    try {
+      onStatusToast(
+        useDocker
+          ? `正在拉取 Docker 镜像 ${item.docker_image} 并连接 ${item.name}...`
+          : `正在将 ${item.name} 切回原生/内置模式...`,
+      );
+      const updated = await mcpLibrarySwitchDocker(item.id, useDocker, true);
+      setBus(updated);
+      const refreshedItem = updated.library.find((x) => x.id === item.id);
+      if (detailItem && detailItem.id === item.id && refreshedItem) {
+        openDetailModal(refreshedItem);
+      }
+      setDockerOfflineNotice(null);
+      await onRefreshBootstrap();
+      onStatusToast(
+        useDocker
+          ? `已拉取并切换 ${item.name} 至 Docker 容器运行`
+          : `已将 ${item.name} 切回原生/内置模式`,
+      );
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("DOCKER_DAEMON_OFFLINE")) {
+        setDockerOfflineNotice({ item, message: msg });
+      }
+      onStatusToast(`切换 Docker 失败: ${msg}`);
+    } finally {
+      setSwitchingDockerId(null);
+    }
+  };
+
   const handleCopyEndpoint = async () => {
     if (!bus) return;
     try {
@@ -142,12 +439,16 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
     try {
       const updated = await mcpRouterToggle(nextEnabled, modeOverride ?? bus?.router_mode ?? "global_write");
       setBus(updated);
+      const rep = updated.last_restore_report;
+      const restoreSummary = rep
+        ? `（已恢复 ${rep.restored.length} / 冲突 ${rep.conflicts.length} / 失败 ${rep.failed.length}）`
+        : "";
       onStatusToast(
         nextEnabled
           ? updated.wired_agents.length > 0
             ? `已开启 MCP 路由并写入 ${updated.wired_agents.join(", ")} 配置`
             : "已开启 MCP 路由（本地聚合端点已就绪）"
-          : "已关闭 MCP 路由并从 agent_stash.json 无损还原外部 Agent 配置",
+          : `已关闭 MCP 路由并执行外部配置恢复${restoreSummary}`,
       );
     } catch (err) {
       onStatusToast(`切换 MCP 路由失败: ${String(err)}`);
@@ -163,28 +464,6 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
       onStatusToast(!item.enabled ? `已启用 ${item.name}` : `已停用 ${item.name}`);
     } catch (err) {
       onStatusToast(`切换 ${item.name} 失败: ${String(err)}`);
-    }
-  };
-
-  const handleToggleAgentAuth = async (item: McpLibraryItemDto, agentId: string) => {
-    const allIds = ROUTABLE_EXTERNAL_AGENTS.map((a) => a.id);
-    const currentSet = new Set(
-      item.allowed_agents.includes("*")
-        ? allIds
-        : item.allowed_agents.map((a) => a.toLowerCase()),
-    );
-    if (currentSet.has(agentId)) {
-      currentSet.delete(agentId);
-    } else {
-      currentSet.add(agentId);
-    }
-    const nextList =
-      currentSet.size === allIds.length ? ["*"] : Array.from(currentSet);
-    try {
-      const updated = await mcpLibrarySetAgents(item.id, nextList);
-      setBus(updated);
-    } catch (err) {
-      onStatusToast(`更新 Agent 授权矩阵失败: ${String(err)}`);
     }
   };
 
@@ -210,6 +489,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
     if (!confirmDeleteItem) return;
     const target = confirmDeleteItem;
     setConfirmDeleteItem(null);
+    if (detailItem?.id === target.id) setDetailItem(null);
     try {
       const updated = await mcpLibraryDelete(target.id);
       setBus(updated);
@@ -221,8 +501,23 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
   };
 
   const handleClickAddDiscover = async (item: McpDiscoverItemDto) => {
+    const useDocker = Boolean(discoverDockerChoice[item.id] && item.docker_image);
     setInstallingDiscoverId(item.id);
     try {
+      if (useDocker) {
+        onStatusToast(`正在拉取 Docker 镜像 ${item.docker_image} 并连接 ${item.name}...`);
+        const updated = await mcpInstallDiscover({
+          id: item.id,
+          host_app_path: null,
+          install_disabled: false,
+          use_docker_variant: true,
+        });
+        setBus(updated);
+        await onRefreshBootstrap();
+        onStatusToast(`已拉取 Docker 镜像并添加 ${item.name}`);
+        return;
+      }
+
       const check = await mcpPreflightDiscover(item.id);
       if (!check.ready) {
         setCustomHostPath(check.detected_host_path || "");
@@ -234,6 +529,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
         id: item.id,
         host_app_path: check.detected_host_path ?? null,
         install_disabled: false,
+        use_docker_variant: false,
       });
       setBus(updated);
       await onRefreshBootstrap();
@@ -397,6 +693,81 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
           </button>
         </div>
 
+        {/* H-08: Conflict-aware MCP config restore report (restored / conflicts / failed) */}
+        {bus?.last_restore_report &&
+          (bus.last_restore_report.restored.length > 0 ||
+            bus.last_restore_report.conflicts.length > 0 ||
+            bus.last_restore_report.failed.length > 0) && (
+            <div className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  最近一次外部配置恢复明细 (H-08 冲突感知恢复)
+                </span>
+                <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">
+                    已恢复 {bus.last_restore_report.restored.length}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300">
+                    冲突 {bus.last_restore_report.conflicts.length}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300">
+                    失败 {bus.last_restore_report.failed.length}
+                  </span>
+                </div>
+              </div>
+              {[
+                ...bus.last_restore_report.conflicts,
+                ...bus.last_restore_report.failed,
+                ...bus.last_restore_report.restored,
+              ].map((r, i) => (
+                <div
+                  key={`${r.agent_id}-${i}`}
+                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-0.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-medium text-[var(--text-primary)]">
+                      {r.agent_id} · {r.status}
+                    </span>
+                    <span className="font-mono text-[10px] text-[var(--text-muted)] truncate">
+                      {r.target_path}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] text-[var(--text-secondary)]">{r.detail}</div>
+                  {r.backup_path && (
+                    <div className="font-mono text-[10px] text-amber-300 truncate">
+                      保留原备份供手动合并: {r.backup_path}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+        {/* Module 6 (§7.1): DOCKER_DAEMON_OFFLINE lightweight guard with one-click native fallback */}
+        {dockerOfflineNotice && (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5 min-w-0 flex-1">
+              <div className="font-semibold text-amber-200 font-mono">
+                DOCKER_DAEMON_OFFLINE · {dockerOfflineNotice.item.name}
+              </div>
+              <div className="text-[11px] text-amber-100/80 break-words">
+                {dockerOfflineNotice.message}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const target = dockerOfflineNotice.item;
+                setDockerOfflineNotice(null);
+                void handleSwitchDocker(target, false);
+              }}
+              className="px-3 py-1.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 text-[11px] font-medium shrink-0 transition"
+            >
+              保留当前原生版
+            </button>
+          </div>
+        )}
+
         {/* Expandable 7-Day MCP Call Logs & Telemetry */}
         <AnimatePresence initial={false}>
           {showLogsDrawer && (
@@ -481,7 +852,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
         </AnimatePresence>
       </section>
 
-      {/* ================= Section 2: 资源库中 (Installed MCP Library — Figure 8) ================= */}
+      {/* ================= Section 2: 资源库中 (Installed MCP Library — Click to inspect Form/JSON) ================= */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
           <div className="flex items-center gap-2">
@@ -491,6 +862,9 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
             </h3>
             <span className="font-mono text-xs text-[var(--text-muted)]">
               {bus?.library.length ?? 0}
+            </span>
+            <span className="text-[11px] text-[var(--text-muted)] hidden sm:inline">
+              · 点击任意 MCP 查看/编辑表单与 JSON 配置
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -565,23 +939,23 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
           {(bus?.library ?? []).map((item) => {
             const isExpanded = Boolean(expandedTools[item.id]);
             const isProbing = probingId === item.id;
+            const isSwitchingDocker = switchingDockerId === item.id;
             const isStopped = item.last_probe_status === "host_app_stopped";
             const isError = item.last_probe_status === "error";
-            const allAgentsAllowed = item.allowed_agents.includes("*");
+            const isDockerMode = item.runtime_mode === "docker";
 
             return (
               <div
                 key={item.id}
-                className={`p-4 rounded-2xl bg-[var(--bg-card)] border border-[var(--border-subtle)] transition space-y-2.5 ${
+                onClick={() => openDetailModal(item)}
+                className={`p-4 rounded-2xl bg-[var(--bg-card)] hover:bg-[var(--bg-card-hover)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] cursor-pointer transition space-y-2.5 ${
                   item.enabled ? "" : "opacity-65"
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  {/* Left: Icon + Name + Tool Count / Status + Command Summary */}
+                  {/* Left: Authentic Brand Logo + Name + Tool Count / Status + Command Summary */}
                   <div className="flex items-start gap-3 min-w-0 flex-1">
-                    <div className="w-9 h-9 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0 mt-0.5">
-                      <McpServerGlyph id={item.id} />
-                    </div>
+                    <McpBrandIcon id={item.id} name={item.name} size={36} className="mt-0.5" />
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-semibold text-[var(--text-primary)]">
@@ -604,12 +978,13 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                         ) : (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setExpandedTools((prev) => ({
                                 ...prev,
                                 [item.id]: !prev[item.id],
-                              }))
-                            }
+                              }));
+                            }}
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] text-emerald-300 hover:bg-emerald-500/20 transition"
                           >
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
@@ -623,7 +998,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                         )}
                       </div>
 
-                      <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                      <div className="text-[11px] font-mono text-[var(--text-secondary)] truncate">
                         {item.summary_hint}
                       </div>
 
@@ -662,67 +1037,80 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* Middle-Right: External Agent Authorization Icon Strip */}
-                  <div className="flex items-center gap-3 shrink-0">
-                    <div
-                      className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)]"
-                      title="点击点亮/置灰单个外部 Agent 对该 MCP 的路由访问授权"
+                  {/* Right Controls: Optional Docker Mode Switcher + 探测 + 删除 + CapsuleSwitch */}
+                  <div
+                    className="flex items-center gap-2 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {item.docker_image && (
+                      <div
+                        className="inline-flex items-center p-0.5 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[10px]"
+                        title={`一键在原生模式与 Docker 镜像 (${item.docker_image}) 之间切换`}
+                      >
+                        <button
+                          type="button"
+                          disabled={isSwitchingDocker}
+                          onClick={() => {
+                            if (isDockerMode) void handleSwitchDocker(item, false);
+                          }}
+                          className={`px-2 py-0.5 rounded-full transition ${
+                            !isDockerMode
+                              ? "bg-[var(--bg-popover)] text-[var(--text-primary)] font-medium"
+                              : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          原生
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSwitchingDocker}
+                          onClick={() => {
+                            if (!isDockerMode) void handleSwitchDocker(item, true);
+                          }}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full transition ${
+                            isDockerMode
+                              ? "bg-sky-500/20 text-sky-300 font-medium"
+                              : "text-[var(--text-muted)] hover:text-sky-300"
+                          }`}
+                        >
+                          {isSwitchingDocker ? (
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          ) : (
+                            <Box className="w-2.5 h-2.5" />
+                          )}
+                          <span>Docker</span>
+                        </button>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={isProbing}
+                      onClick={() => void handleProbeItem(item)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--bg-canvas)] hover:bg-[var(--bg-popover)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
                     >
-                      {ROUTABLE_EXTERNAL_AGENTS.map((ag) => {
-                        const allowed =
-                          allAgentsAllowed ||
-                          item.allowed_agents.some(
-                            (a) => a.toLowerCase() === ag.id,
-                          );
-                        return (
-                          <button
-                            key={ag.id}
-                            type="button"
-                            onClick={() => void handleToggleAgentAuth(item, ag.id)}
-                            title={`${ag.label}: ${allowed ? "已授权访问（点击取消）" : "未授权（点击点亮）"}`}
-                            className={`rounded-md p-0.5 transition ${
-                              allowed
-                                ? "opacity-100 ring-1 ring-white/20"
-                                : "opacity-25 grayscale hover:opacity-55"
-                            }`}
-                          >
-                            <AgentBrandIcon id={ag.id} size={18} />
-                          </button>
-                        );
-                      })}
-                    </div>
+                      {isProbing ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Activity className="w-3 h-3 text-emerald-400" />
+                      )}
+                      <span>探测</span>
+                    </button>
 
-                    {/* Right Controls: 探测 + 删除 + CapsuleSwitch */}
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={isProbing}
-                        onClick={() => void handleProbeItem(item)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--bg-canvas)] hover:bg-[var(--bg-popover)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
-                      >
-                        {isProbing ? (
-                          <Loader2 className="w-3 h-3 animate-spin" />
-                        ) : (
-                          <Activity className="w-3 h-3 text-emerald-400" />
-                        )}
-                        <span>探测</span>
-                      </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteItem(item)}
+                      title={`从资源库删除 ${item.name}`}
+                      className="p-1.5 rounded-full bg-[var(--bg-canvas)] hover:bg-rose-500/15 border border-[var(--border-subtle)] hover:border-rose-500/35 text-[var(--text-muted)] hover:text-rose-300 transition"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
 
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteItem(item)}
-                        title={`从资源库删除 ${item.name}`}
-                        className="p-1.5 rounded-full bg-[var(--bg-canvas)] hover:bg-rose-500/15 border border-[var(--border-subtle)] hover:border-rose-500/35 text-[var(--text-muted)] hover:text-rose-300 transition"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-
-                      <CapsuleSwitch
-                        checked={item.enabled}
-                        onChange={() => void handleToggleLibraryItem(item)}
-                        ariaLabel={`启用或停用 ${item.name}`}
-                      />
-                    </div>
+                    <CapsuleSwitch
+                      checked={item.enabled}
+                      onChange={() => void handleToggleLibraryItem(item)}
+                      ariaLabel={`启用或停用 ${item.name}`}
+                    />
                   </div>
                 </div>
 
@@ -734,6 +1122,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                       animate={{ opacity: 1, height: "auto" }}
                       exit={{ opacity: 0, height: 0 }}
                       className="overflow-hidden"
+                      onClick={(e) => e.stopPropagation()}
                     >
                       <div className="pt-2 border-t border-[var(--border-subtle)]/50 flex flex-wrap gap-1.5">
                         {item.tools.map((t) => (
@@ -754,7 +1143,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
         </div>
       </section>
 
-      {/* ================= Section 3: 发现 (Discover — 12 Curated Security MCPs, Figure 9) ================= */}
+      {/* ================= Section 3: 发现 (Discover — 12 Curated Security MCPs) ================= */}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
           <div className="flex items-center gap-2">
@@ -767,24 +1156,23 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
             </span>
           </div>
           <span className="text-[11px] text-[var(--text-muted)]">
-            点击「添加」自动执行 1 秒前置环境与本体体检，无本体自动引导三出口兜底
+            支持 1 秒前置环境与本体体检；带 Docker 镜像的 MCP 支持一键切换下载并连接容器版
           </span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
           {(bus?.discover ?? []).map((item) => {
             const busy = installingDiscoverId === item.id;
+            const useDocker = Boolean(discoverDockerChoice[item.id]);
             return (
               <div
                 key={item.id}
-                className="p-4 rounded-2xl bg-[var(--bg-card)] hover:bg-[var(--bg-card-hover)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] flex flex-col justify-between gap-3 transition min-h-[176px]"
+                className="p-4 rounded-2xl bg-[var(--bg-card)] hover:bg-[var(--bg-card-hover)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] flex flex-col justify-between gap-3 transition min-h-[184px]"
               >
                 <div className="space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-start gap-2.5 min-w-0">
-                      <div className="w-8 h-8 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
-                        <McpServerGlyph id={item.id} />
-                      </div>
+                      <McpBrandIcon id={item.id} name={item.name} size={32} />
                       <div className="min-w-0">
                         <div className="text-[13px] font-semibold text-[var(--text-primary)] truncate">
                           {item.name}
@@ -796,7 +1184,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                     </div>
                   </div>
 
-                  {/* Connection Mode & Host Dependency Badges */}
+                  {/* Connection Mode, Host Dependency & Optional Docker Switcher */}
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="px-2 py-0.5 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono text-[10px] text-sky-300">
                       {item.connection_badge}
@@ -812,6 +1200,37 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                     >
                       {item.dependency_badge}
                     </span>
+                    {item.docker_image && !item.installed && (
+                      <div className="inline-flex items-center p-0.5 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDiscoverDockerChoice((prev) => ({ ...prev, [item.id]: false }))
+                          }
+                          className={`px-1.5 py-0.2 rounded-full transition ${
+                            !useDocker
+                              ? "bg-[var(--bg-popover)] text-[var(--text-primary)] font-medium"
+                              : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          原生
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDiscoverDockerChoice((prev) => ({ ...prev, [item.id]: true }))
+                          }
+                          className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full transition ${
+                            useDocker
+                              ? "bg-sky-500/20 text-sky-300 font-medium"
+                              : "text-[var(--text-muted)]"
+                          }`}
+                        >
+                          <Box className="w-2.5 h-2.5" />
+                          <span>Docker</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <p className="text-[11px] text-[var(--text-secondary)] line-clamp-3 leading-relaxed">
@@ -821,7 +1240,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
 
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-subtle)]/50">
                   <span className="text-[10px] text-[var(--text-muted)] truncate">
-                    {item.host_hint}
+                    {useDocker && item.docker_image ? item.docker_image : item.host_hint}
                   </span>
                   <button
                     type="button"
@@ -836,12 +1255,17 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                     {busy ? (
                       <>
                         <Loader2 className="w-3 h-3 animate-spin" />
-                        <span>体检中</span>
+                        <span>{useDocker ? "拉取中" : "体检中"}</span>
                       </>
                     ) : item.installed ? (
                       <>
                         <Check className="w-3 h-3" />
                         <span>已添加</span>
+                      </>
+                    ) : useDocker ? (
+                      <>
+                        <Download className="w-3 h-3" />
+                        <span>拉取并连接</span>
                       </>
                     ) : (
                       <>
@@ -856,6 +1280,382 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
           })}
         </div>
       </section>
+
+      {/* ================= Centered Modal 0: Magpie-Style MCP Detail / Edit Modal (Form + JSON) ================= */}
+      <AnimatePresence>
+        {detailItem && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setDetailItem(null)}
+            className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 8 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 4 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-[660px] max-h-[86vh] rounded-2xl bg-[var(--bg-popover)] border border-[var(--border-strong)] shadow-2xl flex flex-col overflow-hidden text-xs"
+            >
+              {/* Modal Header: Brand Icon + Name (left) | 表单 / JSON segmented pill (right) */}
+              <div className="px-5 py-3.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <McpBrandIcon id={detailItem.id} name={formName || detailItem.name} size={24} />
+                  <span className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                    {formName || detailItem.name}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+                    <button
+                      type="button"
+                      onClick={() => switchDetailTab("form")}
+                      className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                        detailTab === "form"
+                          ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-sm"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      表单
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchDetailTab("json")}
+                      className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                        detailTab === "json"
+                          ? "bg-[var(--bg-card)] text-[var(--text-primary)] shadow-sm"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      JSON
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDetailItem(null)}
+                    className="p-1.5 rounded-full text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-card)]"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Modal Body */}
+              <div className="flex-1 overflow-y-auto p-5 space-y-4">
+                {detailTab === "form" ? (
+                  <>
+                    {/* Optional Docker Variant Bar */}
+                    {detailItem.docker_image && (
+                      <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-sky-500/25 flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                            <Box className="w-3.5 h-3.5 text-sky-400" />
+                            <span>支持 Docker 容器模式</span>
+                            <span className="font-mono text-[10px] text-sky-300 truncate">
+                              {detailItem.docker_image}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)]">
+                            当前模式：{detailItem.runtime_mode === "docker" ? "Docker 容器" : "原生 / 内置引擎"}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={switchingDockerId === detailItem.id}
+                          onClick={() =>
+                            void handleSwitchDocker(
+                              detailItem,
+                              detailItem.runtime_mode !== "docker",
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-300 text-[11px] font-medium transition shrink-0"
+                        >
+                          {switchingDockerId === detailItem.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Download className="w-3 h-3" />
+                          )}
+                          <span>
+                            {detailItem.runtime_mode === "docker"
+                              ? "切回原生模式"
+                              : "拉取并连接 Docker"}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* 名称 */}
+                    <div className="grid grid-cols-[72px_1fr] items-start gap-3">
+                      <label className="pt-2 text-right text-[var(--text-secondary)]">名称</label>
+                      <div className="space-y-1">
+                        <input
+                          value={formName}
+                          onChange={(e) => setFormName(e.target.value)}
+                          className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] focus:border-[var(--border-strong)] text-xs text-[var(--text-primary)] outline-none font-mono"
+                        />
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          字母、数字、- 和 _ — Agent 用这个名字称呼它
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* 备注 */}
+                    <div className="grid grid-cols-[72px_1fr] items-start gap-3">
+                      <label className="pt-2 text-right text-[var(--text-secondary)]">备注</label>
+                      <div className="space-y-1">
+                        <input
+                          value={formNotes}
+                          onChange={(e) => setFormNotes(e.target.value)}
+                          placeholder="例如：本地安全分析引擎，只读"
+                          className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] focus:border-[var(--border-strong)] text-xs text-[var(--text-primary)] outline-none"
+                        />
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          可选：用任何语言写下它的用途、什么时候用。只保存在资源库里，不会交给任何 Agent
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* 运行方式 */}
+                    <div className="grid grid-cols-[72px_1fr] items-center gap-3">
+                      <label className="text-right text-[var(--text-secondary)]">运行方式</label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            { id: "stdio", label: "命令" },
+                            { id: "streamable_http", label: "HTTP" },
+                            { id: "sse", label: "SSE" },
+                            ...(detailItem.source === "builtin" || detailItem.transport === "builtin_rust"
+                              ? [{ id: "builtin_rust", label: "内置 Rust" }]
+                              : []),
+                          ] as { id: FormTransportKind; label: string }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setFormTransport(opt.id)}
+                            className={`px-3 py-1 rounded-lg text-xs border transition ${
+                              formTransport === opt.id
+                                ? "bg-[var(--bg-card)] border-[var(--border-strong)] text-[var(--text-primary)] font-medium"
+                                : "bg-[var(--bg-canvas)] border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* 命令 或 URL */}
+                    <div className="grid grid-cols-[72px_1fr] items-start gap-3">
+                      <label className="pt-2 text-right text-[var(--text-secondary)]">
+                        {formTransport === "stdio" || formTransport === "builtin_rust" ? "命令" : "URL"}
+                      </label>
+                      <div className="space-y-1">
+                        {formTransport === "stdio" || formTransport === "builtin_rust" ? (
+                          <>
+                            <textarea
+                              rows={3}
+                              value={formCommandLine}
+                              onChange={(e) => setFormCommandLine(e.target.value)}
+                              placeholder="C:\Windows\System32\wsl.exe -d kali-linux -- /usr/bin/python3 ..."
+                              className="w-full px-3 py-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] focus:border-[var(--border-strong)] font-mono text-[11px] text-[var(--text-primary)] outline-none resize-y leading-relaxed"
+                            />
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              命令及参数，就像在终端里输入的那样（带空格的路径请用双引号包裹）
+                            </p>
+                          </>
+                        ) : (
+                          <>
+                            <input
+                              value={formUrl}
+                              onChange={(e) => setFormUrl(e.target.value)}
+                              placeholder={
+                                formTransport === "sse"
+                                  ? "http://127.0.0.1:11432/sse"
+                                  : "http://127.0.0.1:6520/mcp"
+                              }
+                              className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] focus:border-[var(--border-strong)] font-mono text-xs text-[var(--text-primary)] outline-none"
+                            />
+                            <p className="text-[11px] text-[var(--text-muted)]">
+                              {formTransport === "sse"
+                                ? "SSE 端点地址（受 ARTEX 同源 SSRF 护栏保护）"
+                                : "Streamable HTTP MCP 服务端点 URL"}
+                            </p>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 环境变量 */}
+                    <div className="grid grid-cols-[72px_1fr] items-start gap-3">
+                      <label className="pt-1.5 text-right text-[var(--text-secondary)]">环境变量</label>
+                      <div className="space-y-2">
+                        {formEnvRows.map((row, idx) => (
+                          <div key={idx} className="flex items-center gap-2">
+                            <input
+                              value={row.key}
+                              onChange={(e) =>
+                                setFormEnvRows((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, key: e.target.value } : r)),
+                                )
+                              }
+                              placeholder="KEY"
+                              className="w-40 px-2.5 py-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-primary)] outline-none"
+                            />
+                            <input
+                              value={row.value}
+                              onChange={(e) =>
+                                setFormEnvRows((prev) =>
+                                  prev.map((r, i) => (i === idx ? { ...r, value: e.target.value } : r)),
+                                )
+                              }
+                              placeholder="VALUE 或 ${ENV_NAME}"
+                              className="flex-1 px-2.5 py-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-mono text-[11px] text-[var(--text-primary)] outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFormEnvRows((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="p-1 rounded-md text-[var(--text-muted)] hover:text-rose-300"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setFormEnvRows((prev) => [...prev, { key: "", value: "" }])}
+                          className="inline-flex items-center gap-1 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>添加</span>
+                        </button>
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          值可以引用环境变量，写作 ${"{NAME}"}：令牌不会明文写入其他 Agent 的配置
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* 启动超时 */}
+                    <div className="grid grid-cols-[72px_1fr] items-start gap-3">
+                      <label className="pt-2 text-right text-[var(--text-secondary)]">启动超时</label>
+                      <div className="space-y-1">
+                        <input
+                          type="number"
+                          min={5}
+                          max={600}
+                          value={formTimeout}
+                          onChange={(e) => setFormTimeout(e.target.value)}
+                          placeholder="留空默认 60 秒"
+                          className="w-full px-3 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] focus:border-[var(--border-strong)] font-mono text-xs text-[var(--text-primary)] outline-none"
+                        />
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          等待 MCP 服务器启动与握手的秒数（5–600）；留空使用默认值 60 秒
+                        </p>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  /* JSON Editor View (Figure 7) */
+                  <div className="grid grid-cols-[52px_1fr] items-start gap-3">
+                    <label className="pt-2 text-right text-[var(--text-secondary)] font-mono">
+                      JSON
+                    </label>
+                    <div className="space-y-2">
+                      <textarea
+                        rows={15}
+                        value={jsonDraft}
+                        onChange={(e) => {
+                          setJsonDraft(e.target.value);
+                          setJsonError(null);
+                        }}
+                        spellCheck={false}
+                        className="w-full p-3.5 rounded-xl bg-[var(--bg-canvas)] border border-sky-500/45 focus:border-sky-400 font-mono text-[11px] text-[var(--text-primary)] outline-none resize-y leading-relaxed"
+                      />
+                      {jsonError && (
+                        <div className="text-[11px] text-rose-300 font-mono">{jsonError}</div>
+                      )}
+                      <p className="text-[11px] text-[var(--text-muted)]">
+                        与 Claude Code 的 .mcp.json 格式相同。像 ${"{NAME}"} 这样引用变量的值，在这里仍然是变量名。
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Modal Footer (Magpie Style) */}
+              <div className="px-5 py-3 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteItem(detailItem)}
+                    className="text-xs text-[var(--text-secondary)] hover:text-rose-300 transition"
+                  >
+                    从资源库移除
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const envObj = envRowsToRecord(formEnvRows);
+                      const parsedTimeout = formTimeout.trim() ? Number(formTimeout.trim()) : 60;
+                      const txt =
+                        detailTab === "json"
+                          ? jsonDraft
+                          : formTransport === "stdio" || formTransport === "builtin_rust"
+                            ? (() => {
+                                const { command, args } = parseCommandLine(formCommandLine);
+                                return buildMcpJsonString(
+                                  formName,
+                                  formTransport,
+                                  command,
+                                  args,
+                                  envObj,
+                                  parsedTimeout,
+                                );
+                              })()
+                            : buildMcpJsonString(
+                                formName,
+                                formTransport,
+                                formUrl.trim(),
+                                [],
+                                envObj,
+                                parsedTimeout,
+                              );
+                      void navigator.clipboard?.writeText(txt);
+                      onStatusToast("已复制 MCP JSON 配置到剪贴板");
+                    }}
+                    className="text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
+                  >
+                    复制配置...
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setDetailItem(null)}
+                    className="px-4 py-1.5 rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingDetail}
+                    onClick={() => void handleSaveDetail()}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-fg)] text-xs font-semibold hover:opacity-90 disabled:opacity-50 transition"
+                  >
+                    {savingDetail && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>保存</span>
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* ================= Centered Modal 1: Disable MCP Router Confirm ================= */}
       <AnimatePresence>
@@ -879,7 +1679,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                   关闭 MCP 路由并还原外部 Agent 配置？
                 </h3>
                 <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-                  关闭后，Handler 将停止对外暴露聚合端点 `/mcp`，并自动从 `agent_stash.json` 无损还原所有已写入的外部 CLI 配置。
+                  关闭后，Handler 将停止对外暴露聚合端点 `/mcp`，并对外部 CLI 配置执行 SHA-256 冲突感知恢复（若检测到你手动修改过配置，将标记冲突并同时保留你的文件与原备份供手动合并）。
                 </p>
               </div>
               <div className="flex items-center justify-end gap-2">
@@ -895,7 +1695,7 @@ export const McpBusPanel: React.FC<McpBusPanelProps> = ({
                   onClick={() => void handleToggleRouter(false)}
                   className="px-4 py-1.5 rounded-full bg-rose-500/85 hover:bg-rose-500 text-white text-xs font-medium"
                 >
-                  关闭并无损还原
+                  关闭并执行冲突感知恢复
                 </button>
               </div>
             </motion.div>

@@ -289,6 +289,73 @@ fn sanitize_pkg_token(raw: &str) -> String {
         .collect()
 }
 
+fn probe_wsl_pack_extras_cached(distro: &str, force_refresh: bool) -> HashSet<String> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(Instant, String, HashSet<String>)>>,
+    > = std::sync::OnceLock::new();
+    let cell = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if !force_refresh {
+        let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ts, ref cached_distro, ref set)) = *guard {
+            if cached_distro == distro && ts.elapsed() < Duration::from_secs(30) {
+                return set.clone();
+            }
+        }
+    }
+
+    let check_script = [
+        "export PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:$HOME/go/bin:$HOME/.local/bin:/root/go/bin\"",
+        "for b in nmap masscan ffuf feroxbuster nuclei httpx httpx-toolkit katana sqlmap gdb checksec r2 radare2 binwalk tshark fcrackzip qpdf smbclient chisel hydra john impacket-secretsdump nxc netexec zsteg one_gadget pwn; do",
+        "  if command -v \"$b\" >/dev/null 2>&1; then echo \"BIN:$b\"; fi",
+        "done",
+        "python3 -c 'import importlib.util; mods=[(\"pwntools\",\"pwn\"),(\"pycryptodome\",\"Crypto\"),(\"gmpy2\",\"gmpy2\"),(\"sympy\",\"sympy\"),(\"scapy\",\"scapy\"),(\"flask_unsign\",\"flask_unsign\"),(\"requests\",\"requests\"),(\"bs4\",\"bs4\"),(\"impacket\",\"impacket\")]; found=[n for n,m in mods if importlib.util.find_spec(m) is not None]; [print(\"PY:\"+n) for n in found]; print(\"PY:py_sec_libs\") if len([x for x in found if x != \"impacket\"]) >= 6 else None' 2>/dev/null || true",
+        "",
+    ]
+    .join("\n");
+
+    // Pipe script via stdin to `bash -s` so Windows `wsl.exe` never mangles multiline/CRLF argv strings.
+    let output = {
+        let mut cmd = if cfg!(windows) {
+            let mut c = handler_core::hidden_std_command("wsl.exe");
+            c.args(["-d", distro, "--", "bash", "-s"]);
+            c
+        } else {
+            let mut c = handler_core::hidden_std_command("/bin/bash");
+            c.args(["-s"]);
+            c
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.spawn().and_then(|mut child| {
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(check_script.as_bytes());
+                let _ = stdin.flush();
+            }
+            child.wait_with_output()
+        })
+    };
+
+    let mut set = HashSet::new();
+    if let Ok(out) = output {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(b) = t.strip_prefix("BIN:") {
+                    set.insert(b.to_ascii_lowercase());
+                } else if let Some(p) = t.strip_prefix("PY:") {
+                    set.insert(p.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), distro.to_string(), set.clone()));
+    set
+}
+
 impl DesktopState {
     pub fn probe_wsl_kali_available(&self) -> bool {
         let distro = lock_or_recover(&self.config).shell.wsl_distro.clone();
@@ -307,7 +374,11 @@ impl DesktopState {
     }
 
     pub fn list_kali_tool_packs(&self) -> Vec<KaliToolPackDto> {
-        let installed_bins: HashSet<String> = lock_or_recover(&self.cached_security_tools)
+        self.list_kali_tool_packs_internal(false)
+    }
+
+    pub fn list_kali_tool_packs_internal(&self, force_refresh: bool) -> Vec<KaliToolPackDto> {
+        let mut installed_bins: HashSet<String> = lock_or_recover(&self.cached_security_tools)
             .iter()
             .filter(|t| t.installed)
             .flat_map(|t| {
@@ -318,11 +389,48 @@ impl DesktopState {
             })
             .collect();
         let wsl_available = self.probe_wsl_kali_available();
+        if wsl_available {
+            let distro = lock_or_recover(&self.config).shell.wsl_distro.clone();
+            let target_distro = if distro.trim().is_empty() {
+                "kali-linux"
+            } else {
+                distro.trim()
+            };
+            installed_bins.extend(probe_wsl_pack_extras_cached(target_distro, force_refresh));
+        }
         let (docker_available, _, _) = self.docker_engine.check_daemon();
 
         let mk_item = |id: &str, label: &str, bin: &str, method: &str, target: &str| {
-            let is_inst = installed_bins.contains(&id.to_ascii_lowercase())
-                || installed_bins.contains(&bin.to_ascii_lowercase());
+            let is_inst = match id {
+                "py_sec_libs" => installed_bins.contains("py_sec_libs"),
+                "pwntools" => installed_bins.contains("pwntools") || installed_bins.contains("pwn"),
+                "pycryptodome" => installed_bins.contains("pycryptodome"),
+                "gmpy2" => installed_bins.contains("gmpy2"),
+                "ruby_tools" => installed_bins.contains("zsteg") && installed_bins.contains("one_gadget"),
+                "web_bundle" => {
+                    installed_bins.contains("ffuf")
+                        && installed_bins.contains("feroxbuster")
+                        && installed_bins.contains("nuclei")
+                        && (installed_bins.contains("httpx") || installed_bins.contains("httpx-toolkit"))
+                }
+                "pwn_bundle" => {
+                    installed_bins.contains("gdb")
+                        && installed_bins.contains("checksec")
+                        && (installed_bins.contains("r2") || installed_bins.contains("radare2"))
+                        && installed_bins.contains("binwalk")
+                }
+                "forensics_bundle" => {
+                    installed_bins.contains("tshark")
+                        && installed_bins.contains("fcrackzip")
+                        && installed_bins.contains("qpdf")
+                        && installed_bins.contains("smbclient")
+                        && installed_bins.contains("chisel")
+                }
+                _ => {
+                    installed_bins.contains(&id.to_ascii_lowercase())
+                        || installed_bins.contains(&bin.to_ascii_lowercase())
+                }
+            };
             KaliToolPackItemDto {
                 id: id.to_string(),
                 label: label.to_string(),
@@ -546,22 +654,28 @@ impl DesktopState {
             });
         }
 
-        // Primary path: WSL Kali (or native Linux host) streaming install
+        // Primary path: WSL Kali (runs as `-u root` on Windows WSL so apt/gem never block on sudo password)
         let apt_pkg = recipe.apt_pkg.unwrap_or(&clean_id);
         let fallback_cmd = recipe.wsl_fallback_cmd.unwrap_or("");
         let script = if !fallback_cmd.is_empty() && recipe.apt_pkg.is_some() {
             format!(
-                "set -o pipefail; export DEBIAN_FRONTEND=noninteractive; \
-                 if command -v sudo >/dev/null 2>&1; then SUDO='sudo -n'; else SUDO=''; fi; \
-                 ($SUDO apt-get update -qq && $SUDO apt-get install -y {apt_pkg}) || ({fallback_cmd})"
+                "export DEBIAN_FRONTEND=noninteractive PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:/root/go/bin\"; \
+                 echo '[Handler] apt-get update && install {apt_pkg}'; \
+                 (apt-get update -qq && apt-get install -y --no-install-recommends {apt_pkg}) || ({fallback_cmd})"
             )
         } else if !fallback_cmd.is_empty() {
-            format!("set -o pipefail; {fallback_cmd}")
+            format!(
+                "export DEBIAN_FRONTEND=noninteractive PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:/root/go/bin\"; \
+                 if echo '{fallback_cmd}' | grep -q '^gem '; then command -v gem >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y --no-install-recommends ruby ruby-dev build-essential); fi; \
+                 if echo '{fallback_cmd}' | grep -q '^go '; then command -v go >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y --no-install-recommends golang-go); fi; \
+                 echo '[Handler] running: {fallback_cmd}'; \
+                 {fallback_cmd}"
+            )
         } else {
             format!(
-                "set -o pipefail; export DEBIAN_FRONTEND=noninteractive; \
-                 if command -v sudo >/dev/null 2>&1; then SUDO='sudo -n'; else SUDO=''; fi; \
-                 $SUDO apt-get update -qq && $SUDO apt-get install -y {apt_pkg}"
+                "export DEBIAN_FRONTEND=noninteractive PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin\"; \
+                 echo '[Handler] apt-get update && install {apt_pkg}'; \
+                 apt-get update -qq && apt-get install -y --no-install-recommends {apt_pkg}"
             )
         };
 
@@ -576,6 +690,7 @@ impl DesktopState {
             },
         );
         let refreshed = self.refresh_security_tools().await;
+        let _ = self.list_kali_tool_packs_internal(true);
         self.emit_app_event(
             "handler://tool-install-progress",
             ToolInstallProgressEvent {
@@ -681,45 +796,56 @@ impl DesktopState {
         }
 
         let mut steps = vec![
-            "set -o pipefail".to_string(),
             "export DEBIAN_FRONTEND=noninteractive".to_string(),
-            "if command -v sudo >/dev/null 2>&1; then SUDO='sudo -n'; else SUDO=''; fi".to_string(),
+            "export PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:/root/go/bin\"".to_string(),
+            "FAIL=0".to_string(),
         ];
         if !apt_pkgs.is_empty() {
+            let pkg_list = apt_pkgs.join(" ");
             steps.push(format!(
-                "$SUDO apt-get update -qq && $SUDO apt-get install -y {}",
-                apt_pkgs.join(" ")
+                "echo '[Handler] 正在更新 APT 索引并安装: {pkg_list}'; \
+                 apt-get update -qq && (apt-get install -y --no-install-recommends {pkg_list} || {{ for p in {pkg_list}; do apt-get install -y --no-install-recommends \"$p\" || FAIL=1; done; }})"
             ));
         }
-        for gc in go_cmds {
-            steps.push(format!("(command -v go >/dev/null 2>&1 && {gc}) || true"));
+        if !go_cmds.is_empty() {
+            steps.push("command -v go >/dev/null 2>&1 || (echo '[Handler] 安装 Go 工具链...'; apt-get update -qq && apt-get install -y --no-install-recommends golang-go)".to_string());
+            for gc in go_cmds {
+                steps.push(format!(
+                    "echo '[Handler] 执行: {gc}'; GOPATH=/usr/local GOBIN=/usr/local/bin {gc} || FAIL=1"
+                ));
+            }
         }
         if !pip_pkgs.is_empty() {
+            let pkg_list = pip_pkgs.join(" ");
+            steps.push("python3 -m pip --version >/dev/null 2>&1 || (echo '[Handler] 安装 python3-pip...'; apt-get update -qq && apt-get install -y --no-install-recommends python3-pip python3-dev libgmp-dev libmpfr-dev libmpc-dev)".to_string());
             steps.push(format!(
-                "(python3 -m pip install --break-system-packages -q {} || pip3 install -q {}) || true",
-                pip_pkgs.join(" "),
-                pip_pkgs.join(" ")
+                "echo '[Handler] 正在安装 Python 安全库: {pkg_list}'; \
+                 python3 -m pip install --break-system-packages --upgrade {pkg_list} || {{ for p in {pkg_list}; do python3 -m pip install --break-system-packages \"$p\" || FAIL=1; done; }}"
             ));
         }
         if !gem_pkgs.is_empty() {
+            let pkg_list = gem_pkgs.join(" ");
+            steps.push("command -v gem >/dev/null 2>&1 || (echo '[Handler] 安装 Ruby 与编译工具...'; apt-get update -qq && apt-get install -y --no-install-recommends ruby ruby-dev build-essential)".to_string());
             steps.push(format!(
-                "(command -v gem >/dev/null 2>&1 && $SUDO gem install --no-document {}) || true",
-                gem_pkgs.join(" ")
+                "echo '[Handler] 正在安装 Ruby 安全工具: {pkg_list}'; \
+                 gem install --no-document {pkg_list} || FAIL=1"
             ));
         }
+        steps.push("exit $FAIL".to_string());
 
-        let script = steps.join(" && ");
+        let script = steps.join("\n");
         self.emit_app_event(
             "handler://tool-install-progress",
             ToolInstallProgressEvent {
                 target_id: pack.id.clone(),
                 stage: "starting".to_string(),
-                line: format!("开始安装场景套装「{}」（共 {} 项）...", pack.name, targets.len()),
+                line: format!("开始安装场景套装「{}」（共 {} 项，WSL root 免密模式）...", pack.name, targets.len()),
                 percent: 12,
             },
         );
         let (ok, log_tail) = self.stream_wsl_or_bash_install(&pack.id, &script).await;
         let refreshed = self.refresh_security_tools().await;
+        let _ = self.list_kali_tool_packs_internal(true);
         self.emit_app_event(
             "handler://tool-install-progress",
             ToolInstallProgressEvent {
@@ -755,16 +881,23 @@ impl DesktopState {
         } else {
             distro.trim().to_string()
         };
+        let lf_script = format!("{}\n", script.replace("\r\n", "\n"));
         if cfg!(windows) {
-            self.stream_install_command(
+            self.stream_install_command_with_stdin(
                 target_id,
                 "wsl.exe",
-                &["-d", &target_distro, "--", "bash", "-lc", script],
+                &["-d", &target_distro, "-u", "root", "--", "bash", "-s"],
+                Some(&lf_script),
             )
             .await
         } else {
-            self.stream_install_command(target_id, "/bin/bash", &["-lc", script])
-                .await
+            self.stream_install_command_with_stdin(
+                target_id,
+                "/bin/bash",
+                &["-s"],
+                Some(&lf_script),
+            )
+            .await
         }
     }
 
@@ -774,9 +907,24 @@ impl DesktopState {
         program: &str,
         args: &[&str],
     ) -> (bool, String) {
+        self.stream_install_command_with_stdin(target_id, program, args, None)
+            .await
+    }
+
+    async fn stream_install_command_with_stdin(
+        &self,
+        target_id: &str,
+        program: &str,
+        args: &[&str],
+        stdin_script: Option<&str>,
+    ) -> (bool, String) {
         let mut cmd = hidden_command(program);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if stdin_script.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -785,6 +933,15 @@ impl DesktopState {
             Ok(c) => c,
             Err(err) => return (false, format!("启动安装命令失败: {err}")),
         };
+
+        if let Some(script_body) = stdin_script {
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(script_body.as_bytes()).await;
+                let _ = stdin.flush().await;
+                let _ = stdin.shutdown().await;
+            }
+        }
 
         let mut log_lines: Vec<String> = Vec::new();
         let started = Instant::now();

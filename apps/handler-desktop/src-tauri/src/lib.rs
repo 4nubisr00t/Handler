@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod agent_modes;
 pub mod agent_wiring;
+pub mod async_lanes;
 pub mod commands;
 pub mod host_pty;
 pub mod hosts;
@@ -391,6 +392,8 @@ pub fn run() {
             commands::mcp_library_set_agents,
             commands::mcp_library_probe,
             commands::mcp_library_delete,
+            commands::mcp_library_update,
+            commands::mcp_library_switch_docker,
             commands::mcp_preflight_discover,
             commands::mcp_install_discover,
             commands::skills_trigger_opt,
@@ -1071,14 +1074,32 @@ mod tests {
         // Point test gateway_listen at an unreachable test port so unit tests never touch a live desktop instance
         *state.gateway_listen.lock().unwrap() = "127.0.0.1:1".to_string();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let dispatch = rt
+        // H-07: default RequestReview ceiling refuses launching external CLI without approval UI bypass.
+        let blocked_dispatch = rt
             .block_on(state.dispatch_to_agent(
                 "claude",
                 "Check auth header",
                 Some(&PathBuf::from(&ws_a.path)),
                 Some("group/deep_audit"),
             ))
-            .expect("dispatch_to_agent");
+            .expect("dispatch_to_agent under RequestReview");
+        assert!(!blocked_dispatch.used_live_cli);
+        assert!(blocked_dispatch.command_preview.contains("BLOCKED"));
+
+        // Under explicit Turbo ceiling, command preview & gateway env are constructed cleanly.
+        let dispatch = rt
+            .block_on(state.dispatch_to_agent_with_context(
+                "claude",
+                "Check auth header",
+                Some(&PathBuf::from(&ws_a.path)),
+                Some("group/deep_audit"),
+                60,
+                handler_core::PermissionCeiling::Turbo,
+                None,
+                Some("cluster_ext"),
+                |_| {},
+            ))
+            .expect("dispatch_to_agent_with_context under Turbo");
         assert_eq!(dispatch.agent_id, "claude");
         assert!(dispatch.command_preview.contains("--output-format stream-json"));
         assert!(dispatch.env_preview.contains_key("ANTHROPIC_BASE_URL"));
@@ -1159,6 +1180,9 @@ mod tests {
                     exec_env: None,
                     specialties: vec!["web".to_string()],
                     quota_limit: Some(500),
+                    role: Some("general".to_string()),
+                    weight: Some(100),
+                    enabled: Some(true),
                 }],
             })
             .expect("upsert routing group");
@@ -2163,12 +2187,35 @@ mod tests {
         assert!(run_bgs.iter().all(|t| t.run_id == run.id));
         state.cancel_background_task(&bg1.id).expect("cancel bg1");
         let after_cancel = state.list_run_background_tasks(&run.id);
+        // H-06: cancel transitions Running -> Stopping (never premature `stopped` before OS exit receipt!)
         assert_eq!(
             after_cancel.iter().find(|t| t.id == bg1.id).map(|t| t.status.as_str()),
+            Some("stopping")
+        );
+        assert!(
+            after_cancel.iter().find(|t| t.id == bg1.id).and_then(|t| t.finished_at).is_none(),
+            "finished_at must remain None until real exit confirmation"
+        );
+        // Repeat cancel while stopping is idempotent
+        state.cancel_background_task(&bg1.id).expect("idempotent repeat cancel");
+        // Only after real exit confirmation does it become `stopped` with `finished_at`
+        state.confirm_background_task_terminated(
+            &run.id,
+            &bg1.id,
+            &handler_core::ProcessTerminationRecord::confirmed_stopped(Some(143), "sigterm"),
+            "terminated",
+            12,
+        );
+        let after_confirm = state.list_run_background_tasks(&run.id);
+        assert_eq!(
+            after_confirm.iter().find(|t| t.id == bg1.id).map(|t| t.status.as_str()),
             Some("stopped")
         );
+        assert!(
+            after_confirm.iter().find(|t| t.id == bg1.id).and_then(|t| t.finished_at).is_some()
+        );
         assert_eq!(
-            after_cancel.iter().find(|t| t.id == bg2.id).map(|t| t.status.as_str()),
+            after_confirm.iter().find(|t| t.id == bg2.id).map(|t| t.status.as_str()),
             Some("running")
         );
 
@@ -2387,6 +2434,170 @@ mod tests {
         );
         let sw_subs = state.list_subagents(Some(&sw_res.run_id)).expect("list sw subs");
         assert_eq!(sw_subs.len(), 6, "all 6 swarm branches must run (cap=16)");
+    }
+
+    #[test]
+    fn subagent_routing_follows_direct_main_model_and_uses_soldier_only_for_handler_route_groups() {
+        use crate::agent;
+        use handler_core::{AgentGroupConfig, ProviderConfig, ReasoningEffort};
+
+        let state = DesktopState::initialize(Some(repo_config())).expect("init desktop state");
+        state.set_runtime_mode(RunMode::ClusterSrc);
+
+        let mut cfg = handler_core::GlobalConfig::load(&repo_config()).expect("load repo config");
+        cfg.providers.insert(
+            "cloud_pro".to_string(),
+            serde_json::from_value::<ProviderConfig>(serde_json::json!({
+                "base_url": "https://api.example.invalid/v1",
+                "api_key": "sk-test-cloud-pro",
+                "models": ["claude-opus-4-6", "claude-sonnet-4-6"],
+                "is_local": false,
+                "display_name": "Cloud Pro"
+            }))
+            .expect("cloud_pro provider"),
+        );
+        cfg.providers.insert(
+            "strata_local".to_string(),
+            serde_json::from_value::<ProviderConfig>(serde_json::json!({
+                "base_url": "http://127.0.0.1:18080/v1",
+                "api_key": "local-no-key",
+                "api_key_ref": "local-no-key",
+                "models": ["qwen-local"],
+                "is_local": true,
+                "display_name": "Strata Local"
+            }))
+            .expect("strata_local provider"),
+        );
+        cfg.agent_groups.insert(
+            "legion".to_string(),
+            serde_json::from_value::<AgentGroupConfig>(serde_json::json!({
+                "strategy": "delegent_tiered",
+                "is_builtin": true,
+                "members": [
+                    { "kind": "native_llm", "provider": "cloud_pro", "model": "claude-opus-4-6", "role": "commander", "max_ctx": 200000, "max_output_tokens": 8192 },
+                    { "kind": "native_llm", "provider": "strata_local", "model": "qwen-local", "role": "soldier", "max_ctx": 128000, "max_output_tokens": 4096 }
+                ]
+            }))
+            .expect("legion group"),
+        );
+        cfg.agent_groups.insert(
+            "judge".to_string(),
+            serde_json::from_value::<AgentGroupConfig>(serde_json::json!({
+                "strategy": "fallback_only",
+                "is_builtin": true,
+                "members": [
+                    { "kind": "native_llm", "provider": "cloud_pro", "model": "claude-sonnet-4-6", "role": "general", "max_ctx": 128000, "max_output_tokens": 4096 }
+                ]
+            }))
+            .expect("judge group"),
+        );
+
+        // 1. Direct provider/model selection that ALSO happens to be legion's Commander:
+        //    subagent = "follow" MUST follow the direct main model and NEVER jump to strata_local!
+        let direct_req = LaunchTaskRequest {
+            group_name: "legion".to_string(),
+            model_label: Some("cloud_pro/claude-opus-4-6".to_string()),
+            subagent: Some("follow".to_string()),
+            ..Default::default()
+        };
+        let main_direct =
+            agent::resolve_llm_target(&state, &cfg, &direct_req, ReasoningEffort::High)
+                .expect("resolve direct model");
+        assert_eq!(main_direct.provider_id, "cloud_pro");
+        assert_eq!(main_direct.model, "claude-opus-4-6");
+        assert_eq!(main_direct.route_group, None);
+
+        let sub_direct = agent::resolve_subagent_llm_target(
+            &state,
+            &cfg,
+            &main_direct,
+            direct_req.subagent.as_deref(),
+            ReasoningEffort::High,
+        );
+        assert_eq!(sub_direct.provider_id, "cloud_pro");
+        assert_eq!(sub_direct.model, "claude-opus-4-6");
+        assert_eq!(sub_direct.route_group, None);
+        let soldier_check = agent::resolve_soldier_llm_target(&state, &cfg, &sub_direct);
+        assert_eq!(soldier_check.provider_id, "cloud_pro");
+        assert_eq!(soldier_check.model, "claude-opus-4-6");
+
+        // 2. Explicit Handler routing group `auto/legion` + subagent = "follow":
+        //    main model gets Commander (`cloud_pro`), subagent gets Soldier (`strata_local`).
+        let group_req = LaunchTaskRequest {
+            group_name: "legion".to_string(),
+            model_label: Some("auto/legion".to_string()),
+            subagent: Some("follow".to_string()),
+            ..Default::default()
+        };
+        let main_group =
+            agent::resolve_llm_target(&state, &cfg, &group_req, ReasoningEffort::High)
+                .expect("resolve auto/legion");
+        assert_eq!(main_group.provider_id, "cloud_pro");
+        assert_eq!(main_group.model, "claude-opus-4-6");
+        assert_eq!(main_group.route_group.as_deref(), Some("legion"));
+
+        let sub_group = agent::resolve_subagent_llm_target(
+            &state,
+            &cfg,
+            &main_group,
+            group_req.subagent.as_deref(),
+            ReasoningEffort::High,
+        );
+        assert_eq!(sub_group.provider_id, "strata_local");
+        assert_eq!(sub_group.model, "qwen-local");
+        assert_eq!(sub_group.route_group.as_deref(), Some("legion"));
+
+        // 3. Handler routing group `auto/legion` + explicit direct subagent model pin:
+        //    subagent MUST honor the explicit model pin (`cloud_pro/claude-sonnet-4-6`).
+        let sub_pinned = agent::resolve_subagent_llm_target(
+            &state,
+            &cfg,
+            &main_group,
+            Some("cloud_pro/claude-sonnet-4-6"),
+            ReasoningEffort::High,
+        );
+        assert_eq!(sub_pinned.provider_id, "cloud_pro");
+        assert_eq!(sub_pinned.model, "claude-sonnet-4-6");
+        assert_eq!(sub_pinned.route_group, None);
+        let pinned_after_soldier = agent::resolve_soldier_llm_target(&state, &cfg, &sub_pinned);
+        assert_eq!(pinned_after_soldier.provider_id, "cloud_pro");
+        assert_eq!(pinned_after_soldier.model, "claude-sonnet-4-6");
+
+        // 4. Direct main model + explicit `auto/legion` subagent route group:
+        //    subagent uses `legion`'s Soldier slot.
+        let sub_explicit_group = agent::resolve_subagent_llm_target(
+            &state,
+            &cfg,
+            &main_direct,
+            Some("auto/legion"),
+            ReasoningEffort::High,
+        );
+        assert_eq!(sub_explicit_group.provider_id, "strata_local");
+        assert_eq!(sub_explicit_group.model, "qwen-local");
+
+        // 5. Non-tiered Handler routing group `auto/judge` + subagent = "follow":
+        //    subagent stays on `judge`'s own model, never jumps to `legion` Soldier.
+        let judge_req = LaunchTaskRequest {
+            group_name: "judge".to_string(),
+            model_label: Some("auto/judge".to_string()),
+            subagent: Some("follow".to_string()),
+            ..Default::default()
+        };
+        let main_judge =
+            agent::resolve_llm_target(&state, &cfg, &judge_req, ReasoningEffort::High)
+                .expect("resolve auto/judge");
+        assert_eq!(main_judge.provider_id, "cloud_pro");
+        assert_eq!(main_judge.model, "claude-sonnet-4-6");
+        assert_eq!(main_judge.route_group.as_deref(), Some("judge"));
+        let sub_judge = agent::resolve_subagent_llm_target(
+            &state,
+            &cfg,
+            &main_judge,
+            judge_req.subagent.as_deref(),
+            ReasoningEffort::High,
+        );
+        assert_eq!(sub_judge.provider_id, "cloud_pro");
+        assert_eq!(sub_judge.model, "claude-sonnet-4-6");
     }
 
     #[tokio::test]
@@ -2813,5 +3024,52 @@ mod tests {
         let restored = restore_mcp_router_external_agents(&home).expect("restore");
         assert_eq!(restored, vec!["claude".to_string()]);
         assert_eq!(std::fs::read_to_string(&claude_cfg).unwrap(), r#"{"existing":true}"#);
+
+        // 6. Pause external agent (`toggle_external_agent("codex", false)`) genuinely strips gateway & MCP blocks even without stash
+        let codex_cfg = user_home.join(".codex").join("config.toml");
+        std::fs::create_dir_all(codex_cfg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex_cfg,
+            "# handler:top:begin\nmodel_provider = \"handler\" # handler:provider\n# handler:top:end\n\nmodel = \"gpt-5\"\n\n# handler:begin\n[model_providers.handler]\nname = \"Handler Local Gateway\"\nbase_url = \"http://127.0.0.1:6520/v1\"\n# handler:end\n\n# handler-mcp:begin\n[mcp_servers.handler]\nurl = \"http://127.0.0.1:6520/mcp\"\n# handler-mcp:end\n",
+        )
+        .unwrap();
+        let _ = state.toggle_external_agent("codex", false);
+        let cleaned_codex = std::fs::read_to_string(&codex_cfg).unwrap();
+        assert!(!cleaned_codex.contains("model_provider = \"handler\""));
+        assert!(!cleaned_codex.contains("[model_providers.handler]"));
+        assert!(!cleaned_codex.contains("[mcp_servers.handler]"));
+        assert!(cleaned_codex.contains("model = \"gpt-5\""));
+
+        // 7. MCP library Form/JSON update persists notes, timeout, transport, env
+        let updated_bus = state
+            .mcp_library_update(crate::state::McpLibraryUpdateRequest {
+                id: "custom-kali".to_string(),
+                name: "kali".to_string(),
+                notes: "WSL Kali MCP".to_string(),
+                transport: "stdio".to_string(),
+                command_or_url: "wsl.exe".to_string(),
+                args: vec!["-d".to_string(), "kali-linux".to_string()],
+                env: std::collections::BTreeMap::from([("TEST_VAR".to_string(), "${TOKEN}".to_string())]),
+                startup_timeout_secs: Some(180),
+                host_app_path: None,
+                docker_image: Some("kalilinux/kali-rolling:latest".to_string()),
+                runtime_mode: Some("native".to_string()),
+            })
+            .expect("mcp_library_update");
+        let saved_kali = updated_bus
+            .library
+            .iter()
+            .find(|m| m.id == "custom-kali")
+            .expect("saved custom-kali");
+        assert_eq!(saved_kali.notes, "WSL Kali MCP");
+        assert_eq!(saved_kali.startup_timeout_secs, 180);
+        assert_eq!(saved_kali.env.get("TEST_VAR").map(String::as_str), Some("${TOKEN}"));
+
+        // 8. AsyncLaneManager non-blocking directive & close lifecycle
+        let run_cancel = tokio_util::sync::CancellationToken::new();
+        let lane_mgr = crate::async_lanes::AsyncLaneManager::new("run-lanes-test", 4, &run_cancel);
+        let empty_poll = lane_mgr.poll_lanes(None, 0).await;
+        assert_eq!(empty_poll["active_lanes"], json!(0));
+        lane_mgr.cancel_all();
     }
 }

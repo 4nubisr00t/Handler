@@ -1,15 +1,17 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header::CONTENT_TYPE, HeaderMap, HeaderValue};
+use axum::http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bytes::Bytes;
 use futures_core::Stream;
+use handler_core::TelemetryMetric;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::GatewayResult;
@@ -24,11 +26,37 @@ impl Stream for SseByteStream {
     }
 }
 
-/// Converts an OpenAI Responses API (`POST /v1/responses`) request payload into standard
-/// OpenAI `/v1/chat/completions` format so Codex CLI (v0.171+ `wire_api = "responses"`) can run
-/// seamlessly over ANY Handler-connected model/route (DeepSeek, Gemini, Qwen, Ollama, OpenAI, etc.).
-pub fn responses_request_to_chat(payload: &Value) -> Value {
+/// Result of checking & translating an OpenAI Responses API request into Chat Completions (`H-03`).
+/// Guarantees zero silent dropping of non-text inputs (e.g. images) or unsupported built-in tools.
+#[derive(Debug, Clone)]
+pub struct ResponsesTranslationReport {
+    pub chat_payload: Value,
+    /// Items that cannot be losslessly mapped to text-only chat completions (e.g. `input_image`, built-in tools).
+    pub unsupported_items: Vec<String>,
+    /// Explicit human-readable degradation notes when caller opts into degraded fallback.
+    pub degradation_notes: Vec<String>,
+}
+
+/// Streaming telemetry separating SSE keepalive heartbeats from real Time-To-First-Content-Token (`H-03`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponsesStreamTelemetry {
+    /// True whenever a non-streaming upstream completion was buffered and re-emitted as SSE.
+    pub buffered: bool,
+    /// Number of `: keepalive` heartbeat packets sent prior to real content (NEVER counted as TTFT).
+    pub keepalive_packets: u64,
+    /// Elapsed milliseconds from request start to first real assistant content/tool_call payload.
+    pub ttft_ms: Option<u64>,
+    /// Tri-state token usage telemetry distinguishing upstream omission vs measured 0 vs positive count.
+    pub cached_tokens: TelemetryMetric,
+    pub reasoning_tokens: TelemetryMetric,
+}
+
+/// Inspects & converts an OpenAI Responses API (`POST /v1/responses`) payload into Chat Completions,
+/// explicitly surfacing any non-text blocks or unsupported built-in tool declarations (`H-03`).
+pub fn responses_request_to_chat_checked(payload: &Value) -> ResponsesTranslationReport {
     let mut messages: Vec<Value> = Vec::new();
+    let mut unsupported_items: Vec<String> = Vec::new();
+    let mut degradation_notes: Vec<String> = Vec::new();
 
     if let Some(instr) = payload
         .get("instructions")
@@ -54,10 +82,21 @@ pub fn responses_request_to_chat(payload: &Value) -> Value {
                             "assistant" => "assistant",
                             _ => "user",
                         };
-                        let text = extract_responses_content(item.get("content"));
+                        let (text, block_unsupported) =
+                            extract_responses_content_checked(item.get("content"));
+                        for u in block_unsupported {
+                            degradation_notes.push(format!("message({role}): dropped {u}"));
+                            unsupported_items.push(u);
+                        }
                         if !text.is_empty() {
                             messages.push(json!({ "role": role, "content": text }));
                         }
+                    }
+                    "input_image" | "image_url" | "input_audio" | "input_file" => {
+                        unsupported_items.push(item_type.to_string());
+                        degradation_notes.push(format!(
+                            "top-level non-text input block `{item_type}` cannot be losslessly mapped to text chat/completions"
+                        ));
                     }
                     "function_call" => {
                         let call_id = item
@@ -76,7 +115,6 @@ pub fn responses_request_to_chat(payload: &Value) -> Value {
                             "type": "function",
                             "function": { "name": name, "arguments": args }
                         });
-                        // Coalesce consecutive assistant function_calls into one assistant turn
                         if let Some(last) = messages.last_mut() {
                             if last.get("role").and_then(Value::as_str) == Some("assistant")
                                 && last.get("tool_calls").is_some()
@@ -100,7 +138,15 @@ pub fn responses_request_to_chat(payload: &Value) -> Value {
                             .unwrap_or("call_1");
                         let output = match item.get("output") {
                             Some(Value::String(s)) => s.clone(),
-                            Some(other) => extract_responses_content(Some(other)),
+                            Some(other) => {
+                                let (txt, unsup) = extract_responses_content_checked(Some(other));
+                                for u in unsup {
+                                    degradation_notes
+                                        .push(format!("function_call_output({call_id}): {u}"));
+                                    unsupported_items.push(u);
+                                }
+                                txt
+                            }
                             None => String::new(),
                         };
                         let safe_output = if output.trim().is_empty() {
@@ -114,12 +160,18 @@ pub fn responses_request_to_chat(payload: &Value) -> Value {
                             "content": safe_output
                         }));
                     }
-                    _ => {
-                        // Ignore reasoning/summary items or convert fallback text if present
+                    "reasoning" => {
+                        // Reasoning summary metadata items are advisory and do not alter user input semantics.
+                    }
+                    other => {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
                             if !text.trim().is_empty() {
                                 messages.push(json!({ "role": "user", "content": text }));
                             }
+                        } else {
+                            unsupported_items.push(format!("input_item:{other}"));
+                            degradation_notes
+                                .push(format!("unsupported input item type `{other}`"));
                         }
                     }
                 }
@@ -166,6 +218,12 @@ pub fn responses_request_to_chat(payload: &Value) -> Value {
                         "parameters": t.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
                     }
                 }));
+            } else if !ttype.is_empty() {
+                // H-03: Never silently drop unsupported built-in tools (e.g. web_search_preview, file_search, code_interpreter).
+                unsupported_items.push(format!("builtin_tool:{ttype}"));
+                degradation_notes.push(format!(
+                    "built-in Responses tool `{ttype}` is not supported by chat/completions bridge"
+                ));
             }
         }
         if !mapped_tools.is_empty() {
@@ -173,34 +231,90 @@ pub fn responses_request_to_chat(payload: &Value) -> Value {
         }
     }
 
-    out
+    ResponsesTranslationReport {
+        chat_payload: out,
+        unsupported_items,
+        degradation_notes,
+    }
 }
 
-fn extract_responses_content(content: Option<&Value>) -> String {
+/// Converts an OpenAI Responses API (`POST /v1/responses`) request payload into standard
+/// OpenAI `/v1/chat/completions` format (thin wrapper over `responses_request_to_chat_checked`).
+pub fn responses_request_to_chat(payload: &Value) -> Value {
+    responses_request_to_chat_checked(payload).chat_payload
+}
+
+fn extract_responses_content_checked(content: Option<&Value>) -> (String, Vec<String>) {
     let Some(val) = content else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
     if let Some(s) = val.as_str() {
-        return s.to_string();
+        return (s.to_string(), Vec::new());
     }
     if let Some(arr) = val.as_array() {
-        let parts: Vec<String> = arr
-            .iter()
-            .filter_map(|p| {
-                p.get("text")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or_else(|| p.as_str().map(ToString::to_string))
-            })
-            .collect();
-        return parts.join("\n");
+        let mut parts = Vec::new();
+        let mut unsupported = Vec::new();
+        for p in arr {
+            if let Some(s) = p.as_str() {
+                parts.push(s.to_string());
+                continue;
+            }
+            let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+            match ptype {
+                "input_text" | "output_text" | "text" | "" => {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    }
+                }
+                "input_image" | "image_url" | "input_audio" | "input_file" => {
+                    unsupported.push(ptype.to_string());
+                }
+                other => {
+                    if let Some(t) = p.get("text").and_then(Value::as_str) {
+                        parts.push(t.to_string());
+                    } else {
+                        unsupported.push(format!("content_part:{other}"));
+                    }
+                }
+            }
+        }
+        return (parts.join("\n"), unsupported);
     }
-    val.to_string()
+    (val.to_string(), Vec::new())
+}
+
+/// Extracts tri-state `TelemetryMetric` for `cached_tokens` and `reasoning_tokens` from an upstream
+/// chat completion response, strictly separating missing (`Unavailable`) from explicit `0` (`MeasuredZero`) (`H-03`).
+pub fn extract_usage_metrics(chat_resp: &Value) -> (TelemetryMetric, TelemetryMetric) {
+    let usage = chat_resp.get("usage");
+    let cached_raw = usage.and_then(|u| {
+        u.get("prompt_tokens_details")
+            .or_else(|| u.get("input_tokens_details"))
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| u.get("cached_tokens").and_then(Value::as_u64))
+            .or_else(|| u.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+    });
+    let reasoning_raw = usage.and_then(|u| {
+        u.get("completion_tokens_details")
+            .or_else(|| u.get("output_tokens_details"))
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| u.get("reasoning_tokens").and_then(Value::as_u64))
+    });
+    (
+        TelemetryMetric::from_optional_u64(cached_raw),
+        TelemetryMetric::from_optional_u64(reasoning_raw),
+    )
 }
 
 /// Converts a standard OpenAI Chat Completion response into an OpenAI Responses API JSON object
-/// (supporting both text output and function tool calls).
-pub fn chat_response_to_responses(chat_resp: &Value, requested_model: &str) -> Value {
+/// with H-03 tri-state token telemetry and buffering/TTFT metadata.
+pub fn chat_response_to_responses_with_telemetry(
+    chat_resp: &Value,
+    requested_model: &str,
+    telemetry: &ResponsesStreamTelemetry,
+) -> Value {
     let resp_id = chat_resp
         .get("id")
         .and_then(Value::as_str)
@@ -278,6 +392,18 @@ pub fn chat_response_to_responses(chat_resp: &Value, requested_model: &str) -> V
         .and_then(Value::as_u64)
         .unwrap_or(in_tok + out_tok);
 
+    let (cached_metric, reasoning_metric) = extract_usage_metrics(chat_resp);
+    let cached_json = match cached_metric {
+        TelemetryMetric::Unavailable => Value::Null,
+        TelemetryMetric::MeasuredZero => json!(0),
+        TelemetryMetric::Value(n) => json!(n),
+    };
+    let reasoning_json = match reasoning_metric {
+        TelemetryMetric::Unavailable => Value::Null,
+        TelemetryMetric::MeasuredZero => json!(0),
+        TelemetryMetric::Value(n) => json!(n),
+    };
+
     let now_ts = chrono::Utc::now().timestamp();
     json!({
         "id": resp_id,
@@ -292,12 +418,36 @@ pub fn chat_response_to_responses(chat_resp: &Value, requested_model: &str) -> V
         "output_text": output_text_joined,
         "usage": {
             "input_tokens": in_tok,
-            "input_tokens_details": { "cached_tokens": 0 },
+            "input_tokens_details": { "cached_tokens": cached_json },
             "output_tokens": out_tok,
-            "output_tokens_details": { "reasoning_tokens": 0 },
-            "total_tokens": tot_tok
+            "output_tokens_details": { "reasoning_tokens": reasoning_json },
+            "total_tokens": tot_tok,
+            "telemetry": {
+                "cached_tokens": cached_metric,
+                "reasoning_tokens": reasoning_metric
+            }
+        },
+        "handler_meta": {
+            "buffered": telemetry.buffered,
+            "keepalive_packets": telemetry.keepalive_packets,
+            "ttft_ms": telemetry.ttft_ms,
+            "cached_tokens_metric": cached_metric,
+            "reasoning_tokens_metric": reasoning_metric
         }
     })
+}
+
+/// Converts a standard OpenAI Chat Completion response into an OpenAI Responses API JSON object.
+pub fn chat_response_to_responses(chat_resp: &Value, requested_model: &str) -> Value {
+    let (cached_tokens, reasoning_tokens) = extract_usage_metrics(chat_resp);
+    let tel = ResponsesStreamTelemetry {
+        buffered: false,
+        keepalive_packets: 0,
+        ttft_ms: None,
+        cached_tokens,
+        reasoning_tokens,
+    };
+    chat_response_to_responses_with_telemetry(chat_resp, requested_model, &tel)
 }
 
 /// Renders a completed Responses API object as the exact SSE event stream expected by Codex & Grok CLIs.
@@ -499,6 +649,7 @@ pub async fn handle_openai_responses(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> GatewayResult<Response> {
+    let req_started = Instant::now();
     let want_stream = payload
         .get("stream")
         .and_then(Value::as_bool)
@@ -524,10 +675,40 @@ pub async fn handle_openai_responses(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let chat_payload = responses_request_to_chat(&payload);
+    let allow_degraded = headers
+        .get("x-handler-allow-degraded")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
+    let translation = responses_request_to_chat_checked(&payload);
+    // H-03: Never silently drop non-text input blocks (e.g. input_image) or unsupported built-in tools!
+    if !translation.unsupported_items.is_empty() && !allow_degraded {
+        let body = json!({
+            "error": {
+                "code": "unsupported_input",
+                "type": "invalid_request_error",
+                "message": format!(
+                    "UnsupportedInput: /v1/responses bridge cannot losslessly map non-text or built-in items: [{}]. Pass `X-Handler-Allow-Degraded: true` to explicitly opt into degraded text-only forwarding.",
+                    translation.unsupported_items.join(", ")
+                ),
+                "unsupported_items": translation.unsupported_items,
+                "degradation_notes": translation.degradation_notes
+            }
+        });
+        return Ok((StatusCode::BAD_REQUEST, Json(body)).into_response());
+    }
+
+    let degraded_header_val = if !translation.unsupported_items.is_empty() {
+        Some(translation.unsupported_items.join(","))
+    } else {
+        None
+    };
+
+    let chat_payload = translation.chat_payload;
 
     if want_stream {
-        // Stream SSE keepalive pings every 5s while waiting on upstream reasoning models so Codex/Grok never hit idle read timeouts!
+        // Stream SSE keepalive pings every 5s while waiting on upstream reasoning models.
+        // H-03: Mark `buffered: true` AND separate keepalive count from real first-content TTFT!
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
         let state_c = Arc::clone(&state);
         let req_model_c = requested_model.clone();
@@ -544,10 +725,12 @@ pub async fn handle_openai_responses(
             tokio::pin!(fut);
             let mut ping = tokio::time::interval(Duration::from_secs(5));
             ping.tick().await;
+            let mut keepalive_packets: u64 = 0;
             let result = loop {
                 tokio::select! {
                     res = &mut fut => break res,
                     _ = ping.tick() => {
+                        keepalive_packets += 1;
                         if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
                             return;
                         }
@@ -556,7 +739,20 @@ pub async fn handle_openai_responses(
             };
             match result {
                 Ok(res) => {
-                    let resp_obj = chat_response_to_responses(&res.response, &req_model_c);
+                    let ttft_ms = req_started.elapsed().as_millis() as u64;
+                    let (cached_tokens, reasoning_tokens) = extract_usage_metrics(&res.response);
+                    let tel = ResponsesStreamTelemetry {
+                        buffered: true,
+                        keepalive_packets,
+                        ttft_ms: Some(ttft_ms),
+                        cached_tokens,
+                        reasoning_tokens,
+                    };
+                    let resp_obj = chat_response_to_responses_with_telemetry(
+                        &res.response,
+                        &req_model_c,
+                        &tel,
+                    );
                     let sse = format_responses_sse(&resp_obj);
                     let _ = tx.send(Ok(Bytes::from(sse))).await;
                 }
@@ -586,6 +782,12 @@ pub async fn handle_openai_responses(
             HeaderValue::from_static("text/event-stream; charset=utf-8"),
         );
         hdrs.insert("cache-control", HeaderValue::from_static("no-cache"));
+        hdrs.insert("x-handler-buffered", HeaderValue::from_static("true"));
+        if let Some(ref deg) = degraded_header_val {
+            if let Ok(v) = HeaderValue::from_str(deg) {
+                hdrs.insert("x-handler-degraded", v);
+            }
+        }
         if let Ok(v) = HeaderValue::from_str(&active_model_hdr) {
             hdrs.insert("x-handler-model", v);
         }
@@ -595,8 +797,17 @@ pub async fn handle_openai_responses(
     let res = state
         .forward_chat_completion(&group_or_model, specialty_owned.as_deref(), chat_payload)
         .await?;
+    let ttft_ms = req_started.elapsed().as_millis() as u64;
+    let (cached_tokens, reasoning_tokens) = extract_usage_metrics(&res.response);
+    let tel = ResponsesStreamTelemetry {
+        buffered: false,
+        keepalive_packets: 0,
+        ttft_ms: Some(ttft_ms),
+        cached_tokens,
+        reasoning_tokens,
+    };
 
-    let resp_obj = chat_response_to_responses(&res.response, &requested_model);
+    let resp_obj = chat_response_to_responses_with_telemetry(&res.response, &requested_model, &tel);
     let mut resp = Json(resp_obj).into_response();
 
     let hdrs = resp.headers_mut();
@@ -608,6 +819,14 @@ pub async fn handle_openai_responses(
     }
     if let Ok(v) = HeaderValue::from_str(&res.masked_replacements.to_string()) {
         hdrs.insert("x-handler-masked-count", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&ttft_ms.to_string()) {
+        hdrs.insert("x-handler-ttft-ms", v);
+    }
+    if let Some(ref deg) = degraded_header_val {
+        if let Ok(v) = HeaderValue::from_str(deg) {
+            hdrs.insert("x-handler-degraded", v);
+        }
     }
     Ok(resp)
 }

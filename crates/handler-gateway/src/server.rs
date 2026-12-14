@@ -16,7 +16,8 @@ use bytes::Bytes;
 use futures_core::Stream;
 use handler_collab::{collab_routes, CollabHub};
 use handler_core::{
-    is_loopback_url, GlobalConfig, RunMode, DEFAULT_GATEWAY_PORT, GATEWAY_PORT_PROBE_MAX,
+    is_loopback_url, GlobalConfig, PermissionCeiling, RouteMemberRole, RunMode,
+    DEFAULT_GATEWAY_PORT, GATEWAY_PORT_PROBE_MAX,
 };
 use handler_llm::{run_preflight_checks, PreflightEndpoint};
 use serde::{Deserialize, Serialize};
@@ -69,10 +70,23 @@ pub struct GatewayChatResult {
 }
 
 /// Delegate trait plugged into `GatewayState` so `POST /mcp` serves Handler's
-/// unified MCP Router (aggregating enabled builtin & external MCPs with agent auth matrix & call logging).
+/// unified MCP Router (aggregating enabled builtin & external MCPs with agent auth matrix,
+/// MCP-Zero `?profile=<role>` role views, `PermissionCeiling`, and call logging).
 #[async_trait::async_trait]
 pub trait McpRouterDelegate: Send + Sync {
     async fn handle_mcp_jsonrpc(&self, caller_agent: &str, payload: Value) -> Value;
+
+    /// Extended MCP-Zero JSON-RPC entry receiving optional `?profile=<role>` (`web`, `re`,
+    /// `ai_sec`, `osint`, `cluster_ext`) and caller `PermissionCeiling`.
+    async fn handle_mcp_jsonrpc_with_context(
+        &self,
+        caller_agent: &str,
+        _profile: Option<&str>,
+        _ceiling: Option<PermissionCeiling>,
+        payload: Value,
+    ) -> Value {
+        self.handle_mcp_jsonrpc(caller_agent, payload).await
+    }
 }
 
 /// Shared state for the local `axum` gateway (`127.0.0.1:6520`).
@@ -257,6 +271,8 @@ impl GatewayState {
                         total_errors: 0,
                         rate_limited_count: 0,
                         enabled: true,
+                        role: RouteMemberRole::General,
+                        weight: 100,
                     },
                     direct_api_key: Some(active.api_key),
                     is_router_member: false,
@@ -291,6 +307,8 @@ impl GatewayState {
                                 total_errors: 0,
                                 rate_limited_count: 0,
                                 enabled: true,
+                                role: RouteMemberRole::General,
+                                weight: 100,
                             },
                             direct_api_key: None,
                             is_router_member: false,
@@ -1310,18 +1328,46 @@ async fn handle_kb_asset(
     (StatusCode::NOT_FOUND, "KB asset not found").into_response()
 }
 
-async fn handle_mcp_router_info(State(state): State<Arc<GatewayState>>) -> impl IntoResponse {
+#[derive(Debug, Default, Deserialize)]
+struct McpRouterQuery {
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+fn parse_permission_ceiling_header(headers: &HeaderMap) -> Option<PermissionCeiling> {
+    let raw = headers
+        .get("x-handler-permission-ceiling")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    match raw.to_ascii_lowercase().as_str() {
+        "read_only" | "readonly" | "read-only" => Some(PermissionCeiling::ReadOnly),
+        "request_review" | "requestreview" | "request-review" | "review" => {
+            Some(PermissionCeiling::RequestReview)
+        }
+        "jev_auto" | "jevauto" | "jev-auto" => Some(PermissionCeiling::JevAuto),
+        "turbo" | "allow_all" => Some(PermissionCeiling::Turbo),
+        _ => None,
+    }
+}
+
+async fn handle_mcp_router_info(
+    State(state): State<Arc<GatewayState>>,
+    Query(query): Query<McpRouterQuery>,
+) -> impl IntoResponse {
     Json(json!({
         "name": "handler-mcp-router",
         "version": env!("CARGO_PKG_VERSION"),
         "transport": "streamable_http",
         "enabled": state.is_mcp_router_enabled(),
-        "endpoint": "/mcp"
+        "endpoint": "/mcp",
+        "profile": query.profile,
+        "supported_profiles": ["web", "re", "ai_sec", "osint", "cluster_ext"]
     }))
 }
 
 async fn handle_mcp_router_rpc(
     State(state): State<Arc<GatewayState>>,
+    Query(query): Query<McpRouterQuery>,
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
@@ -1348,6 +1394,20 @@ async fn handle_mcp_router_rpc(
         .unwrap_or("external")
         .to_string();
 
+    let profile = query
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-handler-mcp-profile")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let ceiling = parse_permission_ceiling_header(&headers);
+
     let delegate = state
         .mcp_router
         .read()
@@ -1355,7 +1415,9 @@ async fn handle_mcp_router_rpc(
         .clone();
 
     if let Some(d) = delegate {
-        let resp = d.handle_mcp_jsonrpc(&caller_agent, payload).await;
+        let resp = d
+            .handle_mcp_jsonrpc_with_context(&caller_agent, profile, ceiling, payload)
+            .await;
         return (StatusCode::OK, Json(resp));
     }
 

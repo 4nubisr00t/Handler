@@ -8,6 +8,7 @@ license.workspace = true
 handler-core = { path = "../handler-core" }
 handler-collab = { path = "../handler-collab" }
 handler-llm = { path = "../handler-llm" }
+handler-runner = { path = "../handler-runner" }
 axum.workspace = true
 bytes.workspace = true
 futures-core = "0.3"

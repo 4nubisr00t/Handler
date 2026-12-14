@@ -18,7 +18,10 @@ pub use path_bridge::{win_to_wsl_path, wsl_to_win_path};
 pub use persistent_shell::{
     PersistentShellPool, PersistentSshShell, PersistentWslShell, SshConnectionSpec, SshShellPool,
 };
-pub use process::{hidden_command, hidden_std_command};
+pub use process::{
+    configure_isolated_process_group, hidden_command, hidden_std_command,
+    terminate_process_tree_confirmed, IdempotentStopController, DEFAULT_STOP_GRACE_SECS,
+};
 pub use spill::{append_audit_log, spill_if_needed, AuditLogEntry, SpillResult};
 pub use tools::{SecurityToolSpec, SecurityToolStatus, ToolCategory, ToolRegistry};
 pub use windows_shell::{

@@ -468,11 +468,11 @@ export const Composer: React.FC<ComposerProps> = ({
         ? magpieProvider.models
         : [];
     const magpieItems = magpieModels
-      .filter((m) => !q || `magpie ${m}`.toLowerCase().includes(q))
+      .filter((m) => !q || `${magpieProvider?.id ?? "magpie"} magpie ${m}`.toLowerCase().includes(q))
       .map((m) => ({
         key: `magpie:${m}`,
         group: routingGroups[0]?.name || "offline_solo",
-        label: `magpie/${m}`,
+        label: `${magpieProvider?.id || "magpie"}/${m}`,
         sub: magpieProvider?.base_url || "local gateway",
         tag: "网关",
       }));
@@ -1194,47 +1194,55 @@ export const Composer: React.FC<ComposerProps> = ({
                           );
                         })}
 
-                        <div className="px-2 pt-1 text-[10px] font-semibold text-[var(--text-muted)]">
-                          已接入外部 CLI Agent（Codex / Claude 等）
-                        </div>
-                        {externalAgents
-                          .filter(
-                            (a) =>
-                              a.enabled &&
-                              (!subagentSearch.trim() ||
-                                `${a.label} ${a.id}`
-                                  .toLowerCase()
-                                  .includes(subagentSearch.trim().toLowerCase())),
-                          )
-                          .map((a) => {
-                            const active = subagent === a.id;
-                            return (
-                              <button
-                                key={a.id}
-                                type="button"
-                                onClick={() => {
-                                  onChangeSubagent(a.id);
-                                  setConfigMenuOpen(false);
-                                }}
-                                className={`w-full flex items-center justify-between px-3 py-1.5 rounded-full text-xs transition ${
-                                  active
-                                    ? "bg-[var(--bg-card)] text-[var(--text-primary)]"
-                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-card)]/70"
-                                }`}
-                              >
-                                <span className="flex items-center gap-2 min-w-0">
-                                  <AgentBrandIcon id={a.id} size={18} />
-                                  <span className="truncate">{a.label}</span>
-                                  {a.installed && (
-                                    <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[9px] font-mono shrink-0">
-                                      CLI
+                        {executionMode === "swarm" ? (
+                          <>
+                            <div className="px-2 pt-1 text-[10px] font-semibold text-[var(--text-muted)]">
+                              已接入外部 CLI Agent（仅集群 Cluster 模式可用）
+                            </div>
+                            {externalAgents
+                              .filter(
+                                (a) =>
+                                  a.enabled &&
+                                  (!subagentSearch.trim() ||
+                                    `${a.label} ${a.id}`
+                                      .toLowerCase()
+                                      .includes(subagentSearch.trim().toLowerCase())),
+                              )
+                              .map((a) => {
+                                const active = subagent === a.id;
+                                return (
+                                  <button
+                                    key={a.id}
+                                    type="button"
+                                    onClick={() => {
+                                      onChangeSubagent(a.id);
+                                      setConfigMenuOpen(false);
+                                    }}
+                                    className={`w-full flex items-center justify-between px-3 py-1.5 rounded-full text-xs transition ${
+                                      active
+                                        ? "bg-[var(--bg-card)] text-[var(--text-primary)]"
+                                        : "text-[var(--text-secondary)] hover:bg-[var(--bg-card)]/70"
+                                    }`}
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0">
+                                      <AgentBrandIcon id={a.id} size={18} />
+                                      <span className="truncate">{a.label}</span>
+                                      {a.installed && (
+                                        <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 text-[9px] font-mono shrink-0">
+                                          CLI
+                                        </span>
+                                      )}
                                     </span>
-                                  )}
-                                </span>
-                                {active && <Check className="w-3.5 h-3.5 shrink-0" />}
-                              </button>
-                            );
-                          })}
+                                    {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                  </button>
+                                );
+                              })}
+                          </>
+                        ) : (
+                          <div className="px-2.5 py-1.5 rounded-xl bg-[var(--bg-card)]/50 border border-[var(--border-subtle)] text-[10px] text-[var(--text-muted)]">
+                            外部 CLI Agent 仅在「集群 (Cluster)」模式开放；子智能体默认跟随主模型，仅当主模型选择 Handler 路由组时启用士兵槽位。
+                          </div>
+                        )}
 
                         {groupedModels.map((sec) => (
                           <div key={`sub_${sec.id}`} className="space-y-0.5">

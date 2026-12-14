@@ -33,12 +33,14 @@ export interface BackgroundTaskItem {
   workspacePath: string;
   kind?: "shell" | "subagent" | "mcp" | "docker" | string;
   command?: string;
-  status: "running" | "completed" | "aborted" | "error";
+  status: "running" | "stopping" | "completed" | "aborted" | "error" | "unknown";
   modelProfile?: string;
   createdAt?: string;
   preview?: string;
   logPath?: string | null;
   exitCode?: number | null;
+  lastConfirmedAt?: number | null;
+  terminationReason?: string | null;
   elapsedMs?: number;
   run?: RunRecord;
 }
@@ -136,7 +138,7 @@ export const BackgroundTasksDockedPanel: React.FC<BackgroundTasksDockedPanelProp
     const a: BackgroundTaskItem[] = [];
     const f: BackgroundTaskItem[] = [];
     for (const t of tasks) {
-      if (t.status === "running") a.push(t);
+      if (t.status === "running" || t.status === "stopping") a.push(t);
       else f.push(t);
     }
     return { active: a, finished: f };
@@ -308,10 +310,16 @@ export const BackgroundTasksDockedPanel: React.FC<BackgroundTasksDockedPanelProp
                         </button>
                         <button
                           type="button"
+                          disabled={t.status === "stopping"}
                           onClick={() => onCancelTask(t.id)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 text-[10px] text-rose-300 hover:bg-rose-500/25 transition"
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] transition ${
+                            t.status === "stopping"
+                              ? "bg-amber-500/15 text-amber-300 cursor-wait"
+                              : "bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
+                          }`}
                         >
-                          <Square className="w-2.5 h-2.5 fill-current" /> 停止
+                          <Square className="w-2.5 h-2.5 fill-current" />{" "}
+                          {t.status === "stopping" ? "正在停止" : "停止"}
                         </button>
                       </div>
                     </div>
@@ -396,6 +404,8 @@ export const BackgroundTasksDockedPanel: React.FC<BackgroundTasksDockedPanelProp
                       <div className="flex items-center gap-2 min-w-0">
                         {t.status === "completed" ? (
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        ) : t.status === "unknown" ? (
+                          <Activity className="w-3.5 h-3.5 text-orange-400 shrink-0" />
                         ) : t.status === "aborted" || t.status === "error" ? (
                           <XCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                         ) : (
@@ -411,10 +421,22 @@ export const BackgroundTasksDockedPanel: React.FC<BackgroundTasksDockedPanelProp
                             >
                               {badge.label}
                             </span>
-                            {t.elapsedMs ? <span>{formatElapsed(t.elapsedMs)}</span> : null}
-                            {t.exitCode !== undefined && t.exitCode !== null && (
-                              <span>exit={t.exitCode}</span>
+                            {t.status === "unknown" && (
+                              <span
+                                className="px-1.5 py-0 rounded-full bg-orange-500/15 border border-orange-500/30 text-orange-300 text-[9px]"
+                                title={
+                                  t.lastConfirmedAt
+                                    ? `最后确认时间: ${new Date(t.lastConfirmedAt * 1000).toLocaleString()}`
+                                    : "未收到进程退出回执"
+                                }
+                              >
+                                状态未知
+                              </span>
                             )}
+                            {t.elapsedMs ? <span>{formatElapsed(t.elapsedMs)}</span> : null}
+                            <span>
+                              exit={t.exitCode !== undefined && t.exitCode !== null ? t.exitCode : "未知"}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -465,7 +487,7 @@ export const BackgroundTasksDrawer: React.FC<BackgroundTasksDrawerProps> = ({
     const a: BackgroundTaskItem[] = [];
     const f: BackgroundTaskItem[] = [];
     for (const t of tasks) {
-      if (t.status === "running") a.push(t);
+      if (t.status === "running" || t.status === "stopping") a.push(t);
       else f.push(t);
     }
     return { active: a, finished: f };

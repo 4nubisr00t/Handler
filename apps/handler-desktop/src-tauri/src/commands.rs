@@ -1963,6 +1963,27 @@ pub fn mcp_library_delete(
 }
 
 #[tauri::command]
+pub fn mcp_library_update(
+    state: State<'_, DesktopState>,
+    req: crate::state::McpLibraryUpdateRequest,
+) -> Result<crate::state::McpBusStateDto, String> {
+    state.mcp_library_update(req).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn mcp_library_switch_docker(
+    state: State<'_, DesktopState>,
+    id: String,
+    use_docker: bool,
+    pull_image: Option<bool>,
+) -> Result<crate::state::McpBusStateDto, String> {
+    state
+        .mcp_library_switch_docker(&id, use_docker, pull_image.unwrap_or(true))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub fn mcp_preflight_discover(
     state: State<'_, DesktopState>,
     id: String,

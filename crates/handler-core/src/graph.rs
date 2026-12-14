@@ -2,6 +2,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::trust::VerificationState;
 use crate::verdict::{Verdict, VerdictStatus};
 
 /// Execution mode for a Handler run.
@@ -225,7 +226,7 @@ impl CapabilityKind {
     }
 }
 
-/// Persisted capability entry in `session_capabilities` (`design-v0-6-1.md` §8).
+/// Persisted capability entry in `session_capabilities` (`design-v0-6-1.md` §8 & `design-v0-6-5.md` §5.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCapabilityRecord {
     pub id: String,
@@ -238,6 +239,14 @@ pub struct SessionCapabilityRecord {
     pub evidence_path: String,
     #[serde(default)]
     pub verified_by_jev: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jev_verdict_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    #[serde(default)]
+    pub verification_state: VerificationState,
     pub created_at: i64,
 }
 
@@ -258,12 +267,16 @@ impl SessionCapabilityRecord {
             source_step_id: None,
             evidence_path: evidence_path.into(),
             verified_by_jev: false,
+            evidence_sha256: None,
+            jev_verdict_id: None,
+            verified_at: None,
+            verification_state: VerificationState::Reported,
             created_at: Utc::now().timestamp(),
         }
     }
 }
 
-/// Structured execution step persisted in `execution_steps` (`design-v0-6-1.md` §5.2 & §8).
+/// Structured execution step persisted in `execution_steps` (`design-v0-6-1.md` §5.2 & `design-v0-6-5.md` §5.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStepRecord {
     pub id: String,
@@ -280,6 +293,10 @@ pub struct ExecutionStepRecord {
     pub node_id: Option<String>,
     #[serde(default)]
     pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub termination_reason: Option<String>,
     pub created_at: String,
 }
 
@@ -389,6 +406,14 @@ pub struct GraphNode {
     pub parent_node_ids: Vec<String>,
     #[serde(default)]
     pub capability_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jev_verdict_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_state: Option<VerificationState>,
     pub created_at: String,
 }
 
@@ -414,6 +439,10 @@ impl GraphNode {
             stale_reason: None,
             parent_node_ids: Vec::new(),
             capability_id: None,
+            evidence_sha256: None,
+            jev_verdict_id: None,
+            verified_at: None,
+            verification_state: None,
             created_at: Utc::now().to_rfc3339(),
         }
     }

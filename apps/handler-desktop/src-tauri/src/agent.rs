@@ -35,6 +35,7 @@ use crate::agent_modes::{
     master_worker_extra_tools_for_state, phase_display, record_script_tracking,
     run_jev_finding_validation, swarm_extra_tools_for_state,
 };
+use crate::async_lanes::{async_lane_extra_tools_for_state, AsyncLaneManager};
 use crate::state::{DesktopState, LaunchTaskRequest};
 
 #[derive(Debug, Clone)]
@@ -45,6 +46,10 @@ pub struct ResolvedLlmTarget {
     pub model: String,
     pub is_local: bool,
     pub max_output_tokens: usize,
+    /// Canonical Handler routing group name ONLY when the target was resolved from a Handler
+    /// routing group (`auto/<group>` or `req.group_name` fallback). Always `None` when the user
+    /// explicitly selected a direct `<provider>/<model>`.
+    pub route_group: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +126,228 @@ fn suffix_tag_overlap(haystack: &str, tag: &str) -> usize {
     0
 }
 
+fn resolve_group_with_legacy_alias<'a>(
+    cfg: &'a GlobalConfig,
+    raw_name: &str,
+) -> Option<(&'a str, &'a handler_core::AgentGroupConfig)> {
+    let key = raw_name.trim();
+    if let Some((k, grp)) = cfg.agent_groups.get_key_value(key) {
+        return Some((k.as_str(), grp));
+    }
+    let alias = match key {
+        "offline_solo" => Some("local"),
+        "deep_audit" | "web_assault" => Some("legion"),
+        "ultra-judge" => Some("judge"),
+        s if s.starts_with("profile_") => Some("local"),
+        _ => None,
+    };
+    alias.and_then(|mapped| {
+        cfg.agent_groups
+            .get_key_value(mapped)
+            .map(|(k, grp)| (k.as_str(), grp))
+    })
+}
+
+fn find_provider_id_for_prefix(cfg: &GlobalConfig, raw_prefix: &str) -> Option<String> {
+    let prefix = raw_prefix.trim();
+    if prefix.is_empty() || prefix.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if cfg.providers.contains_key(prefix) {
+        return Some(prefix.to_string());
+    }
+    if let Some((id, _)) = cfg
+        .providers
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(prefix))
+    {
+        return Some(id.clone());
+    }
+    if prefix.eq_ignore_ascii_case("magpie") {
+        if let Some((id, _)) = cfg
+            .providers
+            .iter()
+            .find(|(id, _)| id.to_ascii_lowercase().contains("magpie"))
+        {
+            return Some(id.clone());
+        }
+    }
+    None
+}
+
+fn resolve_provider_target_optional(
+    state: &DesktopState,
+    cfg: &GlobalConfig,
+    provider_id: &str,
+    model: &str,
+    max_output_tokens: usize,
+    route_group: Option<String>,
+) -> Option<ResolvedLlmTarget> {
+    let provider = cfg.providers.get(provider_id)?;
+    let is_local = provider.is_local.unwrap_or(false) || is_loopback_url(&provider.base_url);
+    if state.gateway.is_egress_blocked() && !is_local {
+        return None;
+    }
+    let eff_ref = provider.effective_key_ref();
+    let api_key = if eff_ref.is_empty() {
+        provider.api_key.clone()
+    } else if is_local && eff_ref == "local-no-key" {
+        "local-no-key".to_string()
+    } else {
+        resolve_secret_ref(eff_ref, state.gateway.secrets.as_ref())
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if !provider.api_key.trim().is_empty() {
+                    provider.api_key.clone()
+                } else if is_local {
+                    "local-no-key".to_string()
+                } else {
+                    String::new()
+                }
+            })
+    };
+    if api_key.trim().is_empty() && !is_local {
+        return None;
+    }
+    Some(ResolvedLlmTarget {
+        provider_id: provider_id.to_string(),
+        base_url: provider.base_url.trim_end_matches('/').to_string(),
+        api_key,
+        model: model.to_string(),
+        is_local,
+        max_output_tokens: max_output_tokens.clamp(1024, 32768),
+        route_group,
+    })
+}
+
+fn pick_group_native_member(
+    grp: &handler_core::AgentGroupConfig,
+    desired_role: handler_core::RouteMemberRole,
+) -> Option<&handler_core::AgentMemberConfig> {
+    let eligible = |m: &&handler_core::AgentMemberConfig| {
+        m.enabled
+            && m.kind == "native_llm"
+            && !m.provider.trim().is_empty()
+            && !m.model.trim().is_empty()
+    };
+    if grp.parsed_strategy() == handler_core::RoutingStrategy::DelegentTiered {
+        grp.members
+            .iter()
+            .filter(eligible)
+            .find(|m| m.role == desired_role)
+            .or_else(|| {
+                grp.members
+                    .iter()
+                    .filter(eligible)
+                    .find(|m| m.role == handler_core::RouteMemberRole::General)
+            })
+            .or_else(|| grp.members.iter().find(eligible))
+    } else {
+        grp.members.iter().find(eligible)
+    }
+}
+
+/// Resolves the Delegent `Soldier` model slot ONLY when the active target was explicitly
+/// resolved from a Handler routing group (`fallback.route_group.is_some()`) using
+/// `DelegentTiered` strategy (e.g. `auto/legion` or a custom tiered routing group).
+///
+/// When the user selected a direct `<provider>/<model>` (`fallback.route_group.is_none()`),
+/// built-in specialist subagents strictly inherit `fallback` and NEVER jump to `legion` / local models.
+pub fn resolve_soldier_llm_target(
+    state: &DesktopState,
+    cfg: &GlobalConfig,
+    fallback: &ResolvedLlmTarget,
+) -> ResolvedLlmTarget {
+    let Some(group_name) = fallback.route_group.as_deref() else {
+        return fallback.clone();
+    };
+    let Some((canonical_name, grp)) = resolve_group_with_legacy_alias(cfg, group_name) else {
+        return fallback.clone();
+    };
+    if grp.parsed_strategy() != handler_core::RoutingStrategy::DelegentTiered {
+        return fallback.clone();
+    }
+    let Some(soldier) = grp.members.iter().find(|m| {
+        m.enabled
+            && m.kind == "native_llm"
+            && m.role == handler_core::RouteMemberRole::Soldier
+            && !m.provider.trim().is_empty()
+            && !m.model.trim().is_empty()
+    }) else {
+        return fallback.clone();
+    };
+    resolve_provider_target_optional(
+        state,
+        cfg,
+        &soldier.provider,
+        &soldier.model,
+        soldier.max_output_tokens.max(1024),
+        Some(canonical_name.to_string()),
+    )
+    .unwrap_or_else(|| fallback.clone())
+}
+
+/// Resolves the effective LLM target for subagents given the main target and optional
+/// Composer `subagent` preference:
+/// - Explicit `auto/<group>` in `selected_subagent`: routes through that Handler routing group
+///   (preferring its `Soldier` slot when `DelegentTiered`).
+/// - Explicit `<provider>/<model>` in `selected_subagent`: pins subagents to that direct model
+///   (`route_group = None`) without applying `legion` Soldier substitution.
+/// - `"follow"` / empty / preset specialist / external CLI: inherits `main_target` via
+///   `resolve_soldier_llm_target`, which uses `Soldier` ONLY when the main model itself selected
+///   a Handler `DelegentTiered` routing group.
+pub fn resolve_subagent_llm_target(
+    state: &DesktopState,
+    cfg: &GlobalConfig,
+    main_target: &ResolvedLlmTarget,
+    selected_subagent: Option<&str>,
+    effort: ReasoningEffort,
+) -> ResolvedLlmTarget {
+    let pref = selected_subagent.map(str::trim).unwrap_or("");
+    if !pref.is_empty() && !pref.eq_ignore_ascii_case("follow") && pref != "worker-llm" {
+        if let Some(group_name) = pref.strip_prefix("auto/") {
+            if let Some((canonical_name, grp)) = resolve_group_with_legacy_alias(cfg, group_name) {
+                let desired = if grp.parsed_strategy() == handler_core::RoutingStrategy::DelegentTiered
+                {
+                    handler_core::RouteMemberRole::Soldier
+                } else {
+                    handler_core::RouteMemberRole::Commander
+                };
+                if let Some(member) = pick_group_native_member(grp, desired) {
+                    if let Some(resolved) = resolve_provider_target_optional(
+                        state,
+                        cfg,
+                        &member.provider,
+                        &member.model,
+                        member.max_output_tokens,
+                        Some(canonical_name.to_string()),
+                    ) {
+                        return resolved;
+                    }
+                }
+            }
+        } else if let Some((prov_prefix, model_rest)) = pref.split_once('/') {
+            let clean_model = model_rest.trim();
+            if !clean_model.is_empty() {
+                if let Some(prov_id) = find_provider_id_for_prefix(cfg, prov_prefix) {
+                    if let Some(resolved) = resolve_provider_target_optional(
+                        state,
+                        cfg,
+                        &prov_id,
+                        clean_model,
+                        effort.max_output_tokens(),
+                        None,
+                    ) {
+                        return resolved;
+                    }
+                }
+            }
+        }
+    }
+    resolve_soldier_llm_target(state, cfg, main_target)
+}
+
 pub fn resolve_llm_target(
     state: &DesktopState,
     cfg: &GlobalConfig,
@@ -132,32 +359,41 @@ pub fn resolve_llm_target(
     let mut chosen_provider_id = String::new();
     let mut chosen_model = String::new();
     let mut member_max_out: Option<usize> = None;
+    let mut resolved_route_group: Option<String> = None;
 
     if let Some(group_name) = label.strip_prefix("auto/") {
-        if let Some(grp) = cfg.agent_groups.get(group_name) {
-            if let Some(member) = grp.members.iter().find(|m| {
-                m.kind == "native_llm" && !m.provider.trim().is_empty() && !m.model.trim().is_empty()
-            }) {
+        if let Some((canonical_name, grp)) = resolve_group_with_legacy_alias(cfg, group_name) {
+            if let Some(member) =
+                pick_group_native_member(grp, handler_core::RouteMemberRole::Commander)
+            {
                 chosen_provider_id = member.provider.clone();
                 chosen_model = member.model.clone();
                 member_max_out = Some(member.max_output_tokens);
+                resolved_route_group = Some(canonical_name.to_string());
             }
         }
     } else if let Some((prov_prefix, model_rest)) = label.split_once('/') {
-        if cfg.providers.contains_key(prov_prefix) && !model_rest.trim().is_empty() {
-            chosen_provider_id = prov_prefix.to_string();
-            chosen_model = model_rest.trim().to_string();
+        let clean_model = model_rest.trim();
+        if !clean_model.is_empty() {
+            if let Some(prov_id) = find_provider_id_for_prefix(cfg, prov_prefix) {
+                chosen_provider_id = prov_id;
+                chosen_model = clean_model.to_string();
+                resolved_route_group = None;
+            }
         }
     }
 
     if chosen_provider_id.is_empty() && !req.group_name.trim().is_empty() {
-        if let Some(grp) = cfg.agent_groups.get(req.group_name.trim()) {
-            if let Some(member) = grp.members.iter().find(|m| {
-                m.kind == "native_llm" && !m.provider.trim().is_empty() && !m.model.trim().is_empty()
-            }) {
+        if let Some((canonical_name, grp)) =
+            resolve_group_with_legacy_alias(cfg, req.group_name.trim())
+        {
+            if let Some(member) =
+                pick_group_native_member(grp, handler_core::RouteMemberRole::Commander)
+            {
                 chosen_provider_id = member.provider.clone();
                 chosen_model = member.model.clone();
                 member_max_out = Some(member.max_output_tokens);
+                resolved_route_group = Some(canonical_name.to_string());
             }
         }
     }
@@ -228,6 +464,7 @@ pub fn resolve_llm_target(
         model: chosen_model,
         is_local,
         max_output_tokens,
+        route_group: resolved_route_group,
     })
 }
 
@@ -258,25 +495,76 @@ pub(crate) fn build_runtime_tools_schema(state: &DesktopState) -> Vec<Value> {
         }));
     }
 
-    let ext_servers: Vec<String> = crate::state::lock_or_recover(&state.config)
-        .mcp_servers
-        .iter()
-        .filter(|m| m.transport != "builtin_rust" && m.name != "cyberchef" && m.name != "kali_mcp")
-        .map(|m| m.name.clone())
-        .collect();
-    if !ext_servers.is_empty() {
+    // Include ALL enabled MCP servers from `mcp_servers_v2` (both builtin Rust & external stdio/Docker/SSE)
+    // plus any legacy `handler.toml` entries so every configured MCP is reachable via `mcp_call_server`.
+    let mut mcp_entries: Vec<String> = Vec::new();
+    let mut seen_mcp_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for srv in state.load_mcp_v2_servers() {
+        if !srv.enabled {
+            continue;
+        }
+        let low_id = srv.id.to_ascii_lowercase();
+        seen_mcp_ids.insert(low_id.clone());
+        seen_mcp_ids.insert(srv.name.to_ascii_lowercase());
+        if matches!(low_id.as_str(), "cve" | "kb" | "docker" | "kali-mcp" | "cyberchef-mcp") {
+            // Already exposed as direct first-class schemas, still callable via mcp_call_server too.
+            continue;
+        }
+        let cnt = if !srv.last_tools.is_empty() {
+            srv.last_tools.len()
+        } else {
+            srv.last_tool_count.max(0) as usize
+        };
+        if cnt > 0 {
+            let preview: Vec<&str> = srv.last_tools.iter().take(3).map(String::as_str).collect();
+            if preview.is_empty() {
+                mcp_entries.push(format!("{}({}t)", srv.id, cnt));
+            } else {
+                mcp_entries.push(format!("{}({}t: {})", srv.id, cnt, preview.join("/")));
+            }
+        } else {
+            mcp_entries.push(srv.id);
+        }
+    }
+    for m in &crate::state::lock_or_recover(&state.config).mcp_servers {
+        let low = m.name.to_ascii_lowercase();
+        if m.transport != "builtin_rust"
+            && !matches!(low.as_str(), "cyberchef" | "kali_mcp" | "cve" | "kb" | "docker")
+            && !seen_mcp_ids.contains(&low)
+        {
+            mcp_entries.push(m.name.clone());
+        }
+    }
+    // MCP-Zero on-demand tool discovery across all enabled MCP servers (respecting PermissionCeiling).
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_discover_tools",
+            "description": "MCP-Zero on-demand discovery across enabled Handler MCP servers. Pass `query` and optional `server_hint`; returns concise tool names, purpose, and required params (respects PermissionCeiling).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Capability keyword (e.g. 'sqli', 'jwt', 'binary', 'cve', 'semgrep')." },
+                    "server_hint": { "type": "string", "description": "Optional MCP server id filter (e.g. 'kali-mcp', 'yakit-mcp', 'aig-mcp-scan')." }
+                },
+                "required": ["query"]
+            }
+        }
+    }));
+
+    if !mcp_entries.is_empty() {
         tools.push(json!({
             "type": "function",
             "function": {
                 "name": "mcp_call_server",
                 "description": format!(
-                    "[MCP·优先] Invoke a tool on a configured external MCP server (available: {}). Pass action='list_tools' to discover tools or action='call_tool' with tool_name and arguments.",
-                    ext_servers.join(", ")
+                    "[MCP·全量路由] Call ANY enabled Handler MCP server: [{}]. Use action='list_tools' or action='call_tool' with tool_name and arguments.",
+                    mcp_entries.join(", ")
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "server_name": { "type": "string", "description": "Configured MCP server name." },
+                        "server_name": { "type": "string", "description": "Enabled MCP server id or name (e.g. kali-mcp, yakit-mcp, playwright-mcp, re-mcp, rea-mcp, jadx-mcp, trivy-mcp, semgrep-mcp, aig-mcp-scan, osint-mcp-server, cloud-audit-mcp, memory-mcp)." },
                         "action": { "type": "string", "enum": ["list_tools", "call_tool"] },
                         "tool_name": { "type": "string", "description": "Tool name when action='call_tool'." },
                         "arguments": { "type": "object", "description": "JSON arguments object for the MCP tool." }
@@ -1025,12 +1313,35 @@ fn build_agent_system_prompt(
     );
 
     if exec_mode != ExecutionMode::Fast {
-        let ext_mcp_names: Vec<String> = crate::state::lock_or_recover(&state.config)
-            .mcp_servers
+        let enabled_v2 = state.load_mcp_v2_servers();
+        let mcp_inventory_summary: Vec<String> = enabled_v2
             .iter()
-            .map(|m| m.name.clone())
+            .filter(|m| m.enabled)
+            .map(|m| {
+                let cnt = if !m.last_tools.is_empty() {
+                    m.last_tools.len()
+                } else {
+                    m.last_tool_count.max(0) as usize
+                };
+                format!("`{}`({}/{cnt}t)", m.id, m.transport)
+            })
             .collect();
-        let installed_cli_summary = {
+        let ready_tools_summary: Vec<String> = crate::state::lock_or_recover(&state.cached_security_tools)
+            .iter()
+            .filter(|t| t.installed)
+            .take(28)
+            .map(|t| t.binary.clone())
+            .collect();
+        let (docker_ok, docker_ver, _) = state.docker_engine.check_daemon();
+        let docker_summary = if docker_ok {
+            format!(
+                "Docker ONLINE ({}) — use `container_*` tools (slots: pwn/forensics/sage/python) or Docker MCPs (`playwright-mcp`, `cyberchef-mcp`)",
+                docker_ver.unwrap_or_else(|| "ready".to_string())
+            )
+        } else {
+            "Docker offline (use WSL2 Kali / builtin Rust MCPs)".to_string()
+        };
+        let installed_cli_summary = if exec_mode == ExecutionMode::Swarm {
             let clis = list_available_external_cli_agents(state);
             if clis.is_empty() {
                 "builtin specialists (`recon_scout`, `web_auditor`, `crypto_decoder`, `pwn_reverse`, `exploit_builder`, `forensics_observer`, `ai_security_auditor`)".to_string()
@@ -1040,35 +1351,41 @@ fn build_agent_system_prompt(
                     .map(|(id, label, env)| format!("`{id}` ({label} @ {env})"))
                     .collect();
                 format!(
-                    "**INSTALLED & ENABLED External CLI Subagents**: [{}] (actively invoke these via `delegate_to_worker(specialist=\"<id>\")` for code audit, exploit crafting, deep analysis, or when requested by the user!), plus builtin specialists (`recon_scout`, `web_auditor`, `crypto_decoder`, `pwn_reverse`, `exploit_builder`, `forensics_observer`, `ai_security_auditor`)",
+                    "**Cluster External CLIs**: [{}] + builtin specialists (`recon_scout`, `web_auditor`, `crypto_decoder`, `pwn_reverse`, `exploit_builder`, `forensics_observer`, `ai_security_auditor`)",
                     list.join(", ")
                 )
             }
+        } else {
+            "builtin specialists ONLY (`recon_scout`, `web_auditor`, `crypto_decoder`, `pwn_reverse`, `exploit_builder`, `forensics_observer`, `ai_security_auditor`; external CLIs restricted to Cluster mode)".to_string()
         };
         let mode_orchestration_rule = match exec_mode {
             ExecutionMode::MasterWorker => {
-                "  10. **MasterWorker Delegation & Speculative Fan-Out Discipline (MANDATORY)**: You are the Coordinator. Perform at most 1–2 quick initial read/probe calls to inspect the target. Whenever recon or a `SURFACE` unlocks `>= 2` independent high-value endpoints/services/hypotheses, **immediately fan out** 3–4 concurrent `delegate_to_worker` calls in ONE turn across builtin specialists (`recon_scout`, `web_auditor`, `crypto_decoder`, `pwn_reverse`, `exploit_builder`, `forensics_observer`, `ai_security_auditor`) and installed external CLI agents—Handler executes them concurrently with deduplication! NEVER grind through 5+ repetitive single-request `kali_http_request` calls yourself.\n"
+                "  10. **MasterWorker (`legion` Commander + Soldier)**: You are Commander. Only split across built-in specialists (`spawn_agent` / `followup_task` / `interrupt_agent` / `wait_agent`) when multiple independent surfaces exist. Use `fork_turns='all'` for same-surface deep dives and `fork_turns='none'` for independent review. External CLIs are disabled in MasterWorker.\n"
             }
             ExecutionMode::Swarm => {
-                "  10. **Swarm Speculative Fan-Out Discipline (MANDATORY)**: You are the Cluster Orchestrator. Whenever recon or a `SURFACE` unlocks `>= 2` independent high-value endpoints/services/hypotheses (e.g. `/graphql`, `/admin/`, RPC endpoints, multiple creds), **immediately call `dispatch_swarm_legion`** with 3–4 (up to 16) non-overlapping parallel branches combining built-in specialists (`ai_security_auditor`, `web_auditor`, `recon_scout`, etc.) and installed external CLIs (`grok`, `codex`, `claude`, `cyberstrike`). Handler enforces Visited Surface Cache deduplication and First-Confirmed-Wins early wrap-up automatically.\n"
+                "  10. **Cluster (Swarm) Orchestration**: Only mode permitted to spawn external CLIs (`codex`/`claude`/`grok`/`cyberstrike`/`opencode`) alongside built-in specialists via `spawn_agent` / `spawn_agent_lane`. Reuse idle agents with `followup_task`, deliver passive hints via `send_message`, soft-interrupt off-track agents via `interrupt_agent`, and wait event-driven via `wait_agent`.\n"
             }
             _ => "",
         };
         prompt.push_str(&format!(
-            "  4. For any target, project, script, or workspace task, NEVER stop halfway after writing a script or stating a plan—immediately run it and keep progressing until the goal is achieved or options are exhausted.\n\
+            "  4. For any target, project, script, or workspace task, NEVER stop halfway after writing a script, stating a plan, or spawning background subagents—immediately execute and keep progressing until JEV-verified completion or all high-priority surfaces are exhausted.\n\
                5. Whenever you invoke any tool, first write one crisp sentence in the user's language (using backticks around filenames or commands) explaining what you are about to check, run, or edit.\n\
-               6. **Tool Efficiency & Batch Scripting (MANDATORY)**:\n\
-                  - Use dedicated MCP & native tools for single focused actions: `mcp__kali_mcp__*` for 1–3 initial checks/fingerprinting/scans, `mcp__cyberchef__*` for encoding/decoding/hash/JWT transforms, `Read`/`Write`/`Edit`/`Glob`/`Grep` for file operations, `cve_*` for CVE lookup, `kb_*`/`memory_*` for Knowledge Base & Shared Memory, `container_*` for Docker toolchains, and `mcp_call_server` for external MCPs{}.\n\
-                  - **NO Single-Request Loops**: NEVER call `kali_http_request` more than 3–4 times in a row to test characters, filters, or multiple parameters! Write ONE concise Python (`urllib.request`) batch script under `scratch/` and run it once (or delegate to a specialist subagent / installed CLI) to evaluate dozens of cases in <2s.\n\
-                  - **Concurrent Background Tasks (`start_background_task`)**: Whenever a scan or script may take `>20s`, launch it with `start_background_task` (multiple concurrent tasks supported) and inspect progress via `check_background_task`.\n\
-               7. **Specialist & External CLI Subagents**: When using `delegate_to_worker` or `dispatch_swarm_legion`, choose the best fit from: {}.\n\
+               6. **Active Handler Arsenal Inventory & Progressive Efficiency (MANDATORY)**:\n\
+                  - **All Enabled MCP Servers** (call direct tools `mcp__kali_mcp__*`/`mcp__cyberchef__*`/`cve_*`/`kb_*`/`container_*` OR call ANY server via `mcp_call_server`): {}\n\
+                  - **Docker Workbench**: {}\n\
+                  - **Ready Kali CLI Tools**: [{}]\n\
+                  - **Skills & Knowledge Base**: Mount domain playbooks on demand with `Skill` (e.g. web/sqli/ssrf/jwt/pwn/crypto/forensics/ai-security) and ALWAYS query `kb_search` / `memory_search` for prior writeups & recipes before brute-forcing!\n\
+                  - **NO Single-Request Loops**: NEVER call `kali_http_request` >3–4 times in a row; write ONE compact Python batch script in `scratch/` and run it once, or use `start_background_task` for >20s scans.\n\
+               7. **Specialist & External CLI Subagents**: When using `spawn_agent_lane`, `delegate_to_worker`, or `dispatch_swarm_legion`, choose the best fit from: {}.\n\
                8. **Dual-Channel Capabilities & Findings (`report_capability` / `report_finding`)**: Whenever you confirm a real capability or verified finding, call `report_capability` or `report_finding` ONCE per distinct item with a real `evidence_path` under `artifacts/`.\n\
-               9. **Path Hygiene**: Check the L2 Capabilities Backpack and Workspace Artifact Index BEFORE reading files again; avoid repeatedly reading `workspace.toml` or listing empty workspace folders.\n{}",
-            if ext_mcp_names.is_empty() {
-                String::new()
+               9. **Path Hygiene**: Check the L2 Capabilities Backpack and Workspace Artifact Index BEFORE reading files again.\n{}",
+            if mcp_inventory_summary.is_empty() {
+                "builtin MCPs".to_string()
             } else {
-                format!(", external MCPs via `mcp_call_server`: [{}]", ext_mcp_names.join(", "))
+                mcp_inventory_summary.join(", ")
             },
+            docker_summary,
+            ready_tools_summary.join(", "),
             installed_cli_summary,
             mode_orchestration_rule
         ));
@@ -1169,6 +1486,9 @@ fn classify_tool_call(name: &str) -> (&'static str, &'static str) {
     if name.starts_with("mcp__kali_mcp__") {
         return ("mcp", "MCP · Kali 工具链");
     }
+    if name == "mcp_discover_tools" {
+        return ("mcp", "MCP-Zero 工具发现");
+    }
     if name.starts_with("mcp__") || name == "mcp_call_server" {
         return ("mcp", "调用 MCP 服务");
     }
@@ -1185,7 +1505,20 @@ fn classify_tool_call(name: &str) -> (&'static str, &'static str) {
             ("command", "后台任务")
         }
         "write_file" | "Write" | "Edit" => ("edit", "编辑文件"),
-        "delegate_to_worker" | "dispatch_swarm_legion" | "spawn_observer" => ("subagent", "多智能体协同"),
+        "delegate_to_worker"
+        | "dispatch_swarm_legion"
+        | "spawn_observer"
+        | "spawn_agent"
+        | "send_message"
+        | "followup_task"
+        | "wait_agent"
+        | "interrupt_agent"
+        | "list_agents"
+        | "close_agent"
+        | "spawn_agent_lane"
+        | "poll_agent_lanes"
+        | "send_lane_directive"
+        | "close_agent_lane" => ("subagent", "多智能体协同"),
         "update_core_state" | "record_wp_step" | "report_capability" | "report_finding"
         | "memory_search" | "memory_read" | "memory_write" | "memory_link" => {
             ("memory", "记忆与图谱")
@@ -2706,6 +3039,28 @@ pub(crate) async fn execute_agent_tool(
                 }
             }
         }
+        "mcp_discover_tools" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+            let server_hint = args.get("server_hint").and_then(Value::as_str);
+            let ceiling = handler_core::PermissionCeiling::from_jev_guard_mode(
+                crate::state::lock_or_recover(&state.config).judge.default_jev_guard_mode,
+            );
+            let discovered = state.discover_mcp_tools(query, server_hint, Some(ceiling));
+            let text = serde_json::to_string_pretty(&discovered).unwrap_or_else(|_| "{}".to_string());
+            let item = StepStreamItem {
+                id: call.id.clone(),
+                kind: "mcp:mcp_discover_tools".to_string(),
+                title: format!("MCP-Zero 工具发现: {}", truncate_preview(query, 40)),
+                detail: server_hint.unwrap_or("all").to_string(),
+                status: Some("done".to_string()),
+                output_preview: Some(truncate_preview(&text, 400)),
+                exit_code: Some(0),
+                verdict_status: None,
+                evidence_path: None,
+                elapsed_ms: Some(started.elapsed().as_millis() as u64),
+            };
+            (text, item)
+        }
         "mcp_call_server" => {
             let server_name = args
                 .get("server_name")
@@ -2725,165 +3080,327 @@ pub(crate) async fn execute_agent_tool(
                 .trim();
             let tool_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
-            if server_name.eq_ignore_ascii_case("cyberchef") {
-                use handler_mcp::BuiltinMcpServer;
-                let out_txt = if action == "list_tools" {
-                    serde_json::to_string_pretty(&state.cyberchef_server.list_tools()).unwrap_or_default()
-                } else {
-                    match state.cyberchef_server.call_tool(tool_name, tool_args).await {
-                        Ok(r) => r.content.iter().filter_map(|c| c.text.as_deref()).collect::<Vec<_>>().join("\n"),
-                        Err(e) => format!("cyberchef MCP error: {e}"),
+            // Check whether user switched a dual-mode server (e.g. cyberchef-mcp) to external Docker/stdio in mcp_servers_v2
+            let v2_record = state.load_mcp_v2_servers().into_iter().find(|s| {
+                s.enabled
+                    && (s.id.eq_ignore_ascii_case(&server_name)
+                        || s.name.eq_ignore_ascii_case(&server_name))
+            });
+            let use_builtin = v2_record
+                .as_ref()
+                .map(|r| r.transport == "builtin_rust")
+                .unwrap_or(true);
+
+            if use_builtin {
+                if let Some(builtin) = state.resolve_builtin_mcp_server(&server_name) {
+                    let mut patched_args = tool_args.clone();
+                    if matches!(
+                        server_name.to_ascii_lowercase().as_str(),
+                        "kali_mcp" | "kali-mcp"
+                    ) && patched_args.get("workdir").is_none()
+                    {
+                        if let Some(obj) = patched_args.as_object_mut() {
+                            obj.insert(
+                                "workdir".to_string(),
+                                Value::String(ws.root().display().to_string()),
+                            );
+                        }
                     }
-                };
-                on_swarm_event(SwarmEvent::WorkerOutput {
-                    worker_id: "mcp:cyberchef".to_string(),
-                    task_id: run_id.to_string(),
-                    chunk: format!("[MCP: cyberchef:{tool_name}]\n{}", truncate_preview(&out_txt, 1400)),
-                });
-                let item = StepStreamItem {
-                    id: call.id.clone(),
-                    kind: "mcp:cyberchef".to_string(),
-                    title: format!("MCP[cyberchef]: {}", if tool_name.is_empty() { action } else { tool_name }),
-                    detail: "builtin_rust".to_string(),
-                    status: Some("done".to_string()),
-                    output_preview: Some(truncate_preview(&out_txt, 1800)),
-                    exit_code: Some(0),
-                    verdict_status: None,
-                    evidence_path: None,
-                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
-                };
-                (out_txt, item)
-            } else if server_name.eq_ignore_ascii_case("kali_mcp") {
-                use handler_mcp::BuiltinMcpServer;
-                let mut patched_args = tool_args;
-                if patched_args.get("workdir").is_none() {
-                    if let Some(obj) = patched_args.as_object_mut() {
-                        obj.insert("workdir".to_string(), Value::String(ws.root().display().to_string()));
-                    }
-                }
-                let out_txt = if action == "list_tools" {
-                    serde_json::to_string_pretty(&state.kali_server.list_tools()).unwrap_or_default()
-                } else {
-                    match state.kali_server.call_tool(tool_name, patched_args).await {
-                        Ok(r) => r.content.iter().filter_map(|c| c.text.as_deref()).collect::<Vec<_>>().join("\n"),
-                        Err(e) => format!("kali_mcp error: {e}"),
-                    }
-                };
-                on_swarm_event(SwarmEvent::WorkerOutput {
-                    worker_id: "mcp:kali_mcp".to_string(),
-                    task_id: run_id.to_string(),
-                    chunk: format!("[MCP: kali_mcp:{tool_name}]\n{}", truncate_preview(&out_txt, 1400)),
-                });
-                let item = StepStreamItem {
-                    id: call.id.clone(),
-                    kind: "mcp:kali_mcp".to_string(),
-                    title: format!("MCP[kali_mcp]: {}", if tool_name.is_empty() { action } else { tool_name }),
-                    detail: format!("WSL {}", state.kali_server.distro()),
-                    status: Some("done".to_string()),
-                    output_preview: Some(truncate_preview(&out_txt, 1800)),
-                    exit_code: Some(0),
-                    verdict_status: None,
-                    evidence_path: None,
-                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
-                };
-                (out_txt, item)
-            } else {
-                let server_cfg_opt = cfg
-                    .mcp_servers
-                    .iter()
-                    .find(|m| m.name.eq_ignore_ascii_case(&server_name))
-                    .cloned();
-                match server_cfg_opt {
-                    Some(scfg) => {
-                        let wd = state.config_path.parent().filter(|p| !p.as_os_str().is_empty());
-                        match handler_mcp::McpHub::connect_from_configs(
-                            std::slice::from_ref(&scfg),
-                            cfg.runtime.mode,
-                            cfg.runtime.default_timeout_secs.clamp(10, 60),
-                            wd,
+                    let (is_err, out_txt) = if action == "list_tools" {
+                        (
+                            false,
+                            serde_json::to_string_pretty(&builtin.list_tools()).unwrap_or_default(),
                         )
-                        .await
-                        {
-                            Ok(hub) => {
-                                let (is_err, out_txt) = if action == "list_tools" {
-                                    let list: Vec<_> = hub
-                                        .list_tools()
-                                        .into_iter()
-                                        .map(|t| json!({"name": t.tool_name, "description": t.description}))
-                                        .collect();
-                                    (false, serde_json::to_string_pretty(&list).unwrap_or_default())
-                                } else {
-                                    let qualified = format!("{}:{tool_name}", scfg.name);
-                                    let art_dir = ws.artifacts_dir();
-                                    let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
-                                    match hub
-                                        .call_tool(
-                                            &qualified,
-                                            tool_args,
-                                            run_id,
-                                            &call.id,
-                                            &art_dir,
-                                            handler_mcp::GLOBAL_MCP_CAPTURE_GUARD_BYTES,
-                                        )
-                                        .await
-                                    {
-                                        Ok(out) => (out.is_error, out.inline_text),
-                                        Err(e) => (true, format!("MCP call failed: {e}")),
-                                    }
-                                };
-                                let _ = hub.shutdown_all().await;
-                                on_swarm_event(SwarmEvent::WorkerOutput {
-                                    worker_id: format!("mcp:{server_name}"),
-                                    task_id: run_id.to_string(),
-                                    chunk: format!("[MCP: {server_name}:{tool_name}]\n{}", truncate_preview(&out_txt, 1400)),
-                                });
+                    } else {
+                        match builtin.call_tool(tool_name, patched_args).await {
+                            Ok(r) => (
+                                r.is_error,
+                                r.content
+                                    .iter()
+                                    .filter_map(|c| c.text.as_deref())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            ),
+                            Err(e) => (true, format!("{server_name} MCP error: {e}")),
+                        }
+                    };
+                    let elapsed = started.elapsed().as_millis() as i64;
+                    if let Ok(gs) = GraphStore::open(&state.orchestration_db_path()) {
+                        let _ = gs.record_mcp_call_log(
+                            &server_name,
+                            if tool_name.is_empty() { action } else { tool_name },
+                            "handler",
+                            elapsed,
+                            !is_err,
+                            if is_err { Some(&out_txt) } else { None },
+                        );
+                    }
+                    on_swarm_event(SwarmEvent::WorkerOutput {
+                        worker_id: format!("mcp:{server_name}"),
+                        task_id: run_id.to_string(),
+                        chunk: format!(
+                            "[MCP: {server_name}:{tool_name}]\n{}",
+                            truncate_preview(&out_txt, 1400)
+                        ),
+                    });
+                    let item = StepStreamItem {
+                        id: call.id.clone(),
+                        kind: format!("mcp:{server_name}"),
+                        title: format!(
+                            "MCP[{server_name}]: {}",
+                            if tool_name.is_empty() { action } else { tool_name }
+                        ),
+                        detail: "builtin_rust".to_string(),
+                        status: Some(if is_err { "error" } else { "done" }.to_string()),
+                        output_preview: Some(truncate_preview(&out_txt, 1800)),
+                        exit_code: Some(if is_err { 1 } else { 0 }),
+                        verdict_status: None,
+                        evidence_path: None,
+                        elapsed_ms: Some(elapsed as u64),
+                    };
+                    (out_txt, item)
+                } else {
+                    // Fall through to external v2 / handler.toml server resolution below
+                    let server_cfg_opt = v2_record
+                        .as_ref()
+                        .filter(|r| r.transport != "builtin_rust")
+                        .map(|r| {
+                            (
+                                handler_core::McpServerConfig {
+                                    name: r.id.clone(),
+                                    transport: r.transport.clone(),
+                                    command: if r.transport == "stdio" {
+                                        Some(r.command_or_url.clone())
+                                    } else {
+                                        None
+                                    },
+                                    args: r.args.clone(),
+                                    url: if r.transport != "stdio" {
+                                        Some(r.command_or_url.clone())
+                                    } else {
+                                        None
+                                    },
+                                    env: r.env.clone(),
+                                    headers: std::collections::BTreeMap::new(),
+                                    offline_safe: true,
+                                },
+                                r.startup_timeout_secs.clamp(15, 120) as u64,
+                                r.last_tools.clone(),
+                            )
+                        })
+                        .or_else(|| {
+                            cfg.mcp_servers
+                                .iter()
+                                .find(|m| m.name.eq_ignore_ascii_case(&server_name))
+                                .cloned()
+                                .map(|c| (c, cfg.runtime.default_timeout_secs.clamp(15, 90), Vec::new()))
+                        });
+                    match server_cfg_opt {
+                        Some((scfg, mcp_timeout, cached_tools)) => {
+                            if action == "list_tools" && !cached_tools.is_empty() {
+                                let out_txt = serde_json::to_string_pretty(&json!({
+                                    "server": scfg.name,
+                                    "tool_count": cached_tools.len(),
+                                    "tools": cached_tools
+                                }))
+                                .unwrap_or_default();
                                 let item = StepStreamItem {
                                     id: call.id.clone(),
                                     kind: format!("mcp:{server_name}"),
-                                    title: format!("MCP[{server_name}]: {}", if tool_name.is_empty() { action } else { tool_name }),
-                                    detail: scfg.transport.clone(),
-                                    status: Some(if is_err { "error" } else { "done" }.to_string()),
+                                    title: format!("MCP[{server_name}]: list_tools (cached)"),
+                                    detail: format!("{} · {} 个工具", scfg.transport, cached_tools.len()),
+                                    status: Some("done".to_string()),
                                     output_preview: Some(truncate_preview(&out_txt, 1800)),
-                                    exit_code: Some(if is_err { 1 } else { 0 }),
+                                    exit_code: Some(0),
                                     verdict_status: None,
                                     evidence_path: None,
                                     elapsed_ms: Some(started.elapsed().as_millis() as u64),
                                 };
                                 (out_txt, item)
-                            }
-                            Err(e) => {
-                                let err_s = format!("MCP server `{server_name}` connect failed: {e}");
-                                let item = StepStreamItem {
-                                    id: call.id.clone(),
-                                    kind: format!("mcp:{server_name}"),
-                                    title: format!("MCP[{server_name}] 连接失败"),
-                                    detail: err_s.clone(),
-                                    status: Some("error".to_string()),
-                                    output_preview: Some(err_s.clone()),
-                                    exit_code: Some(1),
-                                    verdict_status: None,
-                                    evidence_path: None,
-                                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
-                                };
-                                (err_s, item)
+                            } else {
+                                let wd = state.config_path.parent().filter(|p| !p.as_os_str().is_empty());
+                                match handler_mcp::McpHub::connect_from_configs(
+                                    std::slice::from_ref(&scfg),
+                                    cfg.runtime.mode,
+                                    mcp_timeout,
+                                    wd,
+                                )
+                                .await
+                                {
+                                    Ok(hub) => {
+                                        let (is_err, out_txt) = if action == "list_tools" {
+                                            let list: Vec<_> = hub
+                                                .list_tools()
+                                                .into_iter()
+                                                .map(|t| json!({"name": t.tool_name, "description": t.description}))
+                                                .collect();
+                                            (false, serde_json::to_string_pretty(&list).unwrap_or_default())
+                                        } else {
+                                            let qualified = format!("{}:{tool_name}", scfg.name);
+                                            let art_dir = ws.artifacts_dir();
+                                            let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
+                                            match hub
+                                                .call_tool(
+                                                    &qualified,
+                                                    tool_args,
+                                                    run_id,
+                                                    &call.id,
+                                                    &art_dir,
+                                                    handler_mcp::GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+                                                )
+                                                .await
+                                            {
+                                                Ok(out) => (out.is_error, out.inline_text),
+                                                Err(e) => (true, format!("MCP call failed: {e}")),
+                                            }
+                                        };
+                                        let _ = hub.shutdown_all().await;
+                                        let elapsed = started.elapsed().as_millis() as i64;
+                                        if let Ok(gs) = GraphStore::open(&state.orchestration_db_path()) {
+                                            let _ = gs.record_mcp_call_log(
+                                                &scfg.name,
+                                                if tool_name.is_empty() { action } else { tool_name },
+                                                "handler",
+                                                elapsed,
+                                                !is_err,
+                                                if is_err { Some(&out_txt) } else { None },
+                                            );
+                                        }
+                                        on_swarm_event(SwarmEvent::WorkerOutput {
+                                            worker_id: format!("mcp:{server_name}"),
+                                            task_id: run_id.to_string(),
+                                            chunk: format!("[MCP: {server_name}:{tool_name}]\n{}", truncate_preview(&out_txt, 1400)),
+                                        });
+                                        let item = StepStreamItem {
+                                            id: call.id.clone(),
+                                            kind: format!("mcp:{server_name}"),
+                                            title: format!("MCP[{server_name}]: {}", if tool_name.is_empty() { action } else { tool_name }),
+                                            detail: scfg.transport.clone(),
+                                            status: Some(if is_err { "error" } else { "done" }.to_string()),
+                                            output_preview: Some(truncate_preview(&out_txt, 1800)),
+                                            exit_code: Some(if is_err { 1 } else { 0 }),
+                                            verdict_status: None,
+                                            evidence_path: None,
+                                            elapsed_ms: Some(elapsed as u64),
+                                        };
+                                        (out_txt, item)
+                                    }
+                                    Err(e) => {
+                                        let err_s = format!("MCP server `{server_name}` connect failed: {e}");
+                                        let item = StepStreamItem {
+                                            id: call.id.clone(),
+                                            kind: format!("mcp:{server_name}"),
+                                            title: format!("MCP[{server_name}] 连接失败"),
+                                            detail: err_s.clone(),
+                                            status: Some("error".to_string()),
+                                            output_preview: Some(err_s.clone()),
+                                            exit_code: Some(1),
+                                            verdict_status: None,
+                                            evidence_path: None,
+                                            elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                                        };
+                                        (err_s, item)
+                                    }
+                                }
                             }
                         }
+                        None => {
+                            let msg = format!("MCP server `{server_name}` is not configured or disabled.");
+                            let item = StepStreamItem {
+                                id: call.id.clone(),
+                                kind: format!("mcp:{server_name}"),
+                                title: format!("MCP[{server_name}] 未配置"),
+                                detail: msg.clone(),
+                                status: Some("error".to_string()),
+                                output_preview: Some(msg.clone()),
+                                exit_code: Some(1),
+                                verdict_status: None,
+                                evidence_path: None,
+                                elapsed_ms: Some(1),
+                            };
+                            (msg, item)
+                        }
                     }
-                    None => {
-                        let msg = format!("MCP server `{server_name}` is not configured.");
+                }
+            } else {
+                // Dual-mode server explicitly switched to external Docker/stdio in mcp_servers_v2
+                let r = v2_record.unwrap();
+                let scfg = handler_core::McpServerConfig {
+                    name: r.id.clone(),
+                    transport: r.transport.clone(),
+                    command: if r.transport == "stdio" { Some(r.command_or_url.clone()) } else { None },
+                    args: r.args.clone(),
+                    url: if r.transport != "stdio" { Some(r.command_or_url.clone()) } else { None },
+                    env: r.env.clone(),
+                    headers: std::collections::BTreeMap::new(),
+                    offline_safe: true,
+                };
+                let wd = state.config_path.parent().filter(|p| !p.as_os_str().is_empty());
+                match handler_mcp::McpHub::connect_from_configs(
+                    std::slice::from_ref(&scfg),
+                    cfg.runtime.mode,
+                    r.startup_timeout_secs.clamp(15, 120) as u64,
+                    wd,
+                )
+                .await
+                {
+                    Ok(hub) => {
+                        let (is_err, out_txt) = if action == "list_tools" {
+                            let list: Vec<_> = hub
+                                .list_tools()
+                                .into_iter()
+                                .map(|t| json!({"name": t.tool_name, "description": t.description}))
+                                .collect();
+                            (false, serde_json::to_string_pretty(&list).unwrap_or_default())
+                        } else {
+                            let qualified = format!("{}:{tool_name}", scfg.name);
+                            let art_dir = ws.artifacts_dir();
+                            let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
+                            match hub
+                                .call_tool(
+                                    &qualified,
+                                    tool_args,
+                                    run_id,
+                                    &call.id,
+                                    &art_dir,
+                                    handler_mcp::GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+                                )
+                                .await
+                            {
+                                Ok(out) => (out.is_error, out.inline_text),
+                                Err(e) => (true, format!("MCP call failed: {e}")),
+                            }
+                        };
+                        let _ = hub.shutdown_all().await;
                         let item = StepStreamItem {
                             id: call.id.clone(),
                             kind: format!("mcp:{server_name}"),
-                            title: format!("MCP[{server_name}] 未配置"),
-                            detail: msg.clone(),
+                            title: format!("MCP[{server_name}]: {}", if tool_name.is_empty() { action } else { tool_name }),
+                            detail: format!("{} ({})", scfg.transport, r.runtime_mode),
+                            status: Some(if is_err { "error" } else { "done" }.to_string()),
+                            output_preview: Some(truncate_preview(&out_txt, 1800)),
+                            exit_code: Some(if is_err { 1 } else { 0 }),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                        };
+                        (out_txt, item)
+                    }
+                    Err(e) => {
+                        let err_s = format!("MCP server `{server_name}` connect failed: {e}");
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: format!("mcp:{server_name}"),
+                            title: format!("MCP[{server_name}] 连接失败"),
+                            detail: err_s.clone(),
                             status: Some("error".to_string()),
-                            output_preview: Some(msg.clone()),
+                            output_preview: Some(err_s.clone()),
                             exit_code: Some(1),
                             verdict_status: None,
                             evidence_path: None,
-                            elapsed_ms: Some(1),
+                            elapsed_ms: Some(started.elapsed().as_millis() as u64),
                         };
-                        (msg, item)
+                        (err_s, item)
                     }
                 }
             }
@@ -4014,6 +4531,9 @@ where
         }
     };
 
+    let subagent_target =
+        resolve_subagent_llm_target(state, &cfg, &target, req.subagent.as_deref(), effort);
+
     // Sync active model/route into Handler's local gateway so external CLI subagents reuse it transparently.
     state
         .gateway
@@ -4133,6 +4653,7 @@ where
                             | "record_wp_step"
                             | "report_capability"
                             | "report_finding"
+                            | "mcp_discover_tools"
                             | "mcp_call_server"
                             | "cve_lookup"
                             | "cve_search"
@@ -4143,19 +4664,24 @@ where
                     ) || n.starts_with("mcp__cyberchef__")
                         || matches!(
                             n,
-                            "mcp__kali_mcp__kali_list_tools"
+                            "mcp__kali_mcp__kali_env_capabilities"
+                                | "mcp__kali_mcp__kali_list_tools"
                                 | "mcp__kali_mcp__kali_web_fingerprint"
+                                | "mcp__kali_mcp__kali_http_raw_replay"
                                 | "mcp__kali_mcp__kali_http_request"
+                                | "mcp__kali_mcp__kali_binary_triage"
                         )
                 })
                 .collect();
             coord_tools.extend(master_worker_extra_tools_for_state(state));
+            coord_tools.extend(async_lane_extra_tools_for_state(state, exec_mode));
             coord_tools
         }
         ExecutionMode::Solo => all_runtime_tools,
         ExecutionMode::Swarm => {
             let mut s = all_runtime_tools;
             s.extend(swarm_extra_tools_for_state(state));
+            s.extend(async_lane_extra_tools_for_state(state, exec_mode));
             if let Some(delegate_tool) = master_worker_extra_tools_for_state(state).into_iter().next() {
                 s.push(delegate_tool);
             }
@@ -4214,11 +4740,60 @@ where
     };
     let mut stage_hub_ids: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+    let lane_concurrency = state
+        .general_settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .max_concurrency
+        .clamp(2, 16);
+    let lane_manager = AsyncLaneManager::new_with_mode(
+        run_id,
+        exec_mode,
+        lane_concurrency,
+        cancel,
+        Some(state),
+        Some(Arc::clone(store)),
+    );
+    let mut lane_wait_nudges = 0usize;
 
     for iter in 0..max_iters {
         let prev_delegation_count = delegation_count;
         if cancel.is_cancelled() {
             break;
+        }
+        // Drain reactive Codex-style async Swarm lane completions & JEV verdicts into Main Agent context
+        let lane_notifs = lane_manager.drain_notifications();
+        if !lane_notifs.is_empty() {
+            let mut lines = Vec::with_capacity(lane_notifs.len() + 1);
+            lines.push("[Swarm 异步子 Agent 航道最新 JEV 结论回传]".to_string());
+            for n in &lane_notifs {
+                let ev_part = n
+                    .evidence_path
+                    .as_deref()
+                    .map(|p| format!(" | evidence={p}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "- `{}` ({}): status={} | JEV={}{}\n  摘要: {}",
+                    n.lane_id,
+                    n.agent,
+                    n.status,
+                    n.jev_verdict,
+                    ev_part,
+                    truncate_preview(&n.summary, 420)
+                ));
+            }
+            let joined_lanes = lines.join("\n");
+            let notice = format!(
+                "⚡ 收到 {} 条异步子 Agent 航道 JEV 结案通知（剩余运行中 {} 条）",
+                lane_notifs.len(),
+                lane_manager.active_count()
+            );
+            on_stream_event(TaskStreamEvent::narration(run_id, notice.clone()));
+            timeline_entries.push(json!({ "kind": "narration", "text": notice }));
+            messages.push(json!({
+                "role": "user",
+                "content": joined_lanes,
+            }));
         }
         // Drain any Antigravity-style mid-run user messages injected while previous step/turn was running
         let injected_before = state.drain_injected_user_messages(run_id);
@@ -4387,7 +4962,7 @@ where
                 store,
                 run_id,
                 &cfg,
-                &target,
+                &subagent_target,
                 &host_env,
                 &core_state,
                 branches,
@@ -4452,6 +5027,85 @@ where
                     "content": format!(
                         "[用户在任务进行中实时补充的信息/纠偏指令，请立即结合当前进展优先响应并调整后续动作]\n{joined}"
                     ),
+                }));
+                continue;
+            }
+
+            // Active Async Subagent Lanes Guard: NEVER terminate the Main Agent right after dispatching
+            // non-blocking subagent lanes! Push the Main Agent to keep advancing its own parallel hypotheses
+            // or drain JEV-verified conclusions from completed lanes before closing out.
+            let active_lane_count = lane_manager.active_count();
+            if use_tools
+                && active_lane_count > 0
+                && iter + 1 < max_iters
+                && !cancel.is_cancelled()
+                && lane_wait_nudges < 12
+            {
+                lane_wait_nudges += 1;
+                if lane_wait_nudges >= 2 {
+                    // Event-driven bounded wait so newly finished JEV conclusions arrive without busy-looping
+                    let _ = lane_manager.poll_lanes(None, 30).await;
+                }
+                let snaps = lane_manager.snapshot_lanes(None);
+                let still_running: Vec<String> = snaps
+                    .iter()
+                    .filter(|s| matches!(s.status.as_str(), "queued" | "running"))
+                    .map(|s| {
+                        format!(
+                            "- `{}` ({}, 已运行 {}s): {}",
+                            s.lane_id,
+                            s.agent,
+                            s.elapsed_ms / 1000,
+                            truncate_preview(&s.objective, 70)
+                        )
+                    })
+                    .collect();
+                let completed_now: Vec<String> = snaps
+                    .iter()
+                    .filter(|s| !matches!(s.status.as_str(), "queued" | "running"))
+                    .map(|s| {
+                        format!(
+                            "- `{}` ({}): status={} | JEV={} | {}",
+                            s.lane_id,
+                            s.agent,
+                            s.status,
+                            s.jev_verdict,
+                            truncate_preview(&s.summary, 240)
+                        )
+                    })
+                    .collect();
+                let continue_directive = if !still_running.is_empty() {
+                    format!(
+                        "[主对话非阻塞协同守卫 · 第 {} 次续推]\n当前仍有 {} 条外部/专家子 Agent 航道正在后台深度推进（享有 480s 深度取证窗口）：\n{}\n{}\n\n**请勿在派发子 Agent 后停下！**\n1. 若仍有未探索的攻击面、其他 MCP 工具（`mcp_call_server`）、Docker 容器、Skill 剧本或知识库线索，请立即自主调用工具并行推进你自己的主线或继续拉起新的并发航道；\n2. 若所有主线假设均已探索完毕，请调用 `poll_agent_lanes(wait_secs=35)` 等待后台航道返回经 JEV 核验的结论，综合所有已验证证据后再收口（严禁零证据猜想，零薛定谔铁律）。",
+                        lane_wait_nudges,
+                        still_running.len(),
+                        still_running.join("\n"),
+                        if completed_now.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n已收口航道：\n{}", completed_now.join("\n"))
+                        }
+                    )
+                } else {
+                    format!(
+                        "[异步子 Agent 航道已全部收口，请综合以下 JEV 结论验证并输出最终报告或继续深挖]\n{}",
+                        completed_now.join("\n")
+                    )
+                };
+                on_stream_event(TaskStreamEvent::narration(
+                    run_id,
+                    format!(
+                        "⚡ 异步并发航道守护（运行中 {} 条）：继续自主推进主线并等待 JEV 闭环...",
+                        still_running.len()
+                    ),
+                ));
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": candidate_content,
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": continue_directive,
                 }));
                 continue;
             }
@@ -4622,7 +5276,7 @@ where
                     let store_c = Arc::clone(store);
                     let run_c = run_id.to_string();
                     let cfg_c = cfg.clone();
-                    let tgt_c = target.clone();
+                    let tgt_c = subagent_target.clone();
                     let host_c = host_env.to_string();
                     let selected_sub_c = req.subagent.clone();
                     let core_c = core_state.clone();
@@ -4712,6 +5366,7 @@ where
                                 &core_c,
                                 objective,
                                 cmd_hint,
+                                exec_mode == ExecutionMode::Swarm,
                                 &cancel_c,
                                 task_started,
                                 &mut swarm_tx,
@@ -4819,13 +5474,14 @@ where
                             store,
                             run_id,
                             &cfg,
-                            &target,
+                            &subagent_target,
                             &host_env,
                             req.subagent.as_deref(),
                             req_specialist,
                             &core_state,
                             objective,
                             cmd_hint,
+                            exec_mode == ExecutionMode::Swarm,
                             cancel,
                             task_started,
                             on_swarm_event,
@@ -4845,7 +5501,7 @@ where
                             store,
                             run_id,
                             &cfg,
-                            &target,
+                            &subagent_target,
                             &host_env,
                             &core_state,
                             claim,
@@ -4856,6 +5512,360 @@ where
                             on_stream_event,
                         )
                         .await
+                    }
+                    "spawn_agent" => {
+                        delegation_count += 1;
+                        http_probe_streak = 0;
+                        let role_s = args_val
+                            .get("role")
+                            .or_else(|| args_val.get("agent"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("web_auditor");
+                        let task_s = args_val
+                            .get("task")
+                            .or_else(|| args_val.get("objective"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(trimmed_prompt);
+                        let fork_turns = args_val
+                            .get("fork_turns")
+                            .and_then(Value::as_str)
+                            .and_then(handler_core::ForkTurnsPolicy::parse)
+                            .unwrap_or(handler_core::ForkTurnsPolicy::All);
+                        let evidence_paths: Vec<String> = args_val
+                            .get("evidence_paths")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                            .unwrap_or_default();
+                        let ws_host = ws.root().display().to_string();
+                        let ws_exec = handler_core::HostExecContext::map_host_path_to_linux(&ws_host);
+                        let ceiling = handler_core::PermissionCeiling::from_jev_guard_mode(
+                            state.get_effective_jev_guard_mode(run_id),
+                        );
+                        let host_ctx = if host_env.starts_with("wsl") {
+                            handler_core::HostExecContext::for_wsl(
+                                &cfg.shell.wsl_distro,
+                                ws_host,
+                                ws_exec,
+                                ceiling,
+                            )
+                        } else {
+                            handler_core::HostExecContext::for_local(ws_host, ceiling)
+                        };
+                        let (out_text, ok_flag) = match lane_manager.spawn_agent_primitive(
+                            state,
+                            ws,
+                            store,
+                            &cfg,
+                            &subagent_target,
+                            &host_env,
+                            role_s,
+                            task_s,
+                            fork_turns,
+                            None,
+                            evidence_paths,
+                            Some(host_ctx),
+                            task_started,
+                        ) {
+                            Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), true),
+                            Err(e) => (json!({ "ok": false, "error": e }).to_string(), false),
+                        };
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("spawn_agent ({role_s}, fork={})", fork_turns.as_str()),
+                            detail: truncate_preview(task_s, 140),
+                            status: Some(if ok_flag { "done" } else { "failed" }.to_string()),
+                            output_preview: Some(truncate_preview(&out_text, 800)),
+                            exit_code: if ok_flag { Some(0) } else { None },
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "send_message" => {
+                        let aid = args_val.get("agent_id").and_then(Value::as_str).unwrap_or("");
+                        let content = args_val.get("content").and_then(Value::as_str).unwrap_or("");
+                        let (out_text, ok_flag) = match lane_manager.send_message_primitive(aid, content) {
+                            Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), true),
+                            Err(e) => (json!({ "ok": false, "error": e }).to_string(), false),
+                        };
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("send_message -> `{aid}` (不触发新轮次)"),
+                            detail: truncate_preview(content, 120),
+                            status: Some(if ok_flag { "done" } else { "failed" }.to_string()),
+                            output_preview: Some(out_text.clone()),
+                            exit_code: if ok_flag { Some(0) } else { None },
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "followup_task" => {
+                        let aid = args_val.get("agent_id").and_then(Value::as_str).unwrap_or("");
+                        let task_s = args_val.get("task").and_then(Value::as_str).unwrap_or("");
+                        let (out_text, ok_flag) = match lane_manager.followup_task_primitive(
+                            state,
+                            ws,
+                            store,
+                            &cfg,
+                            &subagent_target,
+                            &host_env,
+                            aid,
+                            task_s,
+                            task_started,
+                        ) {
+                            Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), true),
+                            Err(e) => (json!({ "ok": false, "error": e }).to_string(), false),
+                        };
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("followup_task -> `{aid}` (复用会话上下文)"),
+                            detail: truncate_preview(task_s, 140),
+                            status: Some(if ok_flag { "done" } else { "failed" }.to_string()),
+                            output_preview: Some(out_text.clone()),
+                            exit_code: if ok_flag { Some(0) } else { None },
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "wait_agent" => {
+                        let ids: Vec<String> = args_val
+                            .get("agent_ids")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
+                            .unwrap_or_default();
+                        let wait_all = args_val
+                            .get("mode")
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| m.eq_ignore_ascii_case("all"));
+                        let timeout_secs = args_val
+                            .get("timeout_secs")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(30);
+                        let res_val = lane_manager.wait_agent_primitive(&ids, wait_all, timeout_secs).await;
+                        let out_text = serde_json::to_string_pretty(&res_val).unwrap_or_default();
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("wait_agent (mode={}, {}s)", if wait_all { "all" } else { "any" }, timeout_secs),
+                            detail: format!("targets={}", ids.len()),
+                            status: Some("done".to_string()),
+                            output_preview: Some(truncate_preview(&out_text, 1200)),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "interrupt_agent" => {
+                        let aid = args_val.get("agent_id").and_then(Value::as_str).unwrap_or("");
+                        let reason = args_val.get("reason").and_then(Value::as_str).unwrap_or("redirect");
+                        let (out_text, ok_flag) = match lane_manager.interrupt_agent_primitive(aid, reason) {
+                            Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), true),
+                            Err(e) => (json!({ "ok": false, "error": e }).to_string(), false),
+                        };
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("interrupt_agent `{aid}` (软中断保留上下文)"),
+                            detail: reason.to_string(),
+                            status: Some(if ok_flag { "done" } else { "failed" }.to_string()),
+                            output_preview: Some(out_text.clone()),
+                            exit_code: if ok_flag { Some(0) } else { None },
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "list_agents" => {
+                        let res_val = lane_manager.list_agents_primitive();
+                        let out_text = serde_json::to_string_pretty(&res_val).unwrap_or_default();
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: "list_agents (智能体树与终态视图)".to_string(),
+                            detail: exec_mode.as_v06_str().to_string(),
+                            status: Some("done".to_string()),
+                            output_preview: Some(truncate_preview(&out_text, 1200)),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "close_agent" => {
+                        let aid = args_val.get("agent_id").and_then(Value::as_str).unwrap_or("");
+                        let reason = args_val.get("reason").and_then(Value::as_str).unwrap_or("closed_by_commander");
+                        let (out_text, ok_flag) = match lane_manager.close_agent_primitive(aid, reason) {
+                            Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), true),
+                            Err(e) => (json!({ "ok": false, "error": e }).to_string(), false),
+                        };
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("close_agent `{aid}`"),
+                            detail: reason.to_string(),
+                            status: Some(if ok_flag { "done" } else { "failed" }.to_string()),
+                            output_preview: Some(out_text.clone()),
+                            exit_code: if ok_flag { Some(0) } else { None },
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "spawn_agent_lane" => {
+                        delegation_count += 1;
+                        http_probe_streak = 0;
+                        let agent_name = args_val
+                            .get("agent")
+                            .or_else(|| args_val.get("specialist"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("web_auditor");
+                        let objective = args_val
+                            .get("objective")
+                            .and_then(Value::as_str)
+                            .unwrap_or(trimmed_prompt);
+                        let surface_key = args_val.get("surface_key").and_then(Value::as_str);
+                        let jev_required = args_val
+                            .get("jev_required")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        let max_followup = args_val
+                            .get("max_followup_rounds")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as usize;
+                        let res_val = lane_manager.spawn_lane(
+                            state,
+                            ws,
+                            store,
+                            &cfg,
+                            &subagent_target,
+                            &host_env,
+                            &core_state,
+                            agent_name,
+                            objective,
+                            surface_key,
+                            jev_required,
+                            max_followup,
+                            task_started,
+                        );
+                        let out_text = serde_json::to_string_pretty(&res_val).unwrap_or_default();
+                        let lane_label = res_val
+                            .get("lane_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(agent_name);
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("异步航道拉起 `{lane_label}` ({agent_name})"),
+                            detail: truncate_preview(objective, 160),
+                            status: Some("done".to_string()),
+                            output_preview: Some(truncate_preview(&out_text, 800)),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "poll_agent_lanes" => {
+                        let filter_ids: Option<Vec<String>> = args_val
+                            .get("lane_ids")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(ToString::to_string)
+                                    .collect()
+                            });
+                        let wait_secs = args_val
+                            .get("wait_secs")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let res_val = lane_manager
+                            .poll_lanes(filter_ids.as_deref(), wait_secs)
+                            .await;
+                        let out_text = serde_json::to_string_pretty(&res_val).unwrap_or_default();
+                        let active = res_val.get("active_lanes").and_then(Value::as_u64).unwrap_or(0);
+                        let confirmed = res_val
+                            .get("confirmed_lanes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("异步航道状态汇总（运行中 {active} · JEV 确认 {confirmed}）"),
+                            detail: format!("wait_secs={wait_secs}"),
+                            status: Some("done".to_string()),
+                            output_preview: Some(truncate_preview(&out_text, 1200)),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "send_lane_directive" => {
+                        let lane_id = args_val
+                            .get("lane_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let directive = args_val
+                            .get("directive")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let out_text = match lane_manager.send_directive(lane_id, directive) {
+                            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
+                            Err(e) => json!({ "ok": false, "error": e }).to_string(),
+                        };
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("向航道 `{lane_id}` 追加指令"),
+                            detail: truncate_preview(directive, 140),
+                            status: Some("done".to_string()),
+                            output_preview: Some(out_text.clone()),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
+                    }
+                    "close_agent_lane" => {
+                        let lane_id = args_val
+                            .get("lane_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let reason = args_val.get("reason").and_then(Value::as_str);
+                        let out_text = match lane_manager.close_lane(lane_id, reason) {
+                            Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
+                            Err(e) => json!({ "ok": false, "error": e }).to_string(),
+                        };
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "swarm".to_string(),
+                            title: format!("关闭异步航道 `{lane_id}`"),
+                            detail: reason.unwrap_or("主 Agent 主动收口").to_string(),
+                            status: Some("done".to_string()),
+                            output_preview: Some(out_text.clone()),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(task_started.elapsed().as_millis() as u64),
+                        };
+                        (out_text, item)
                     }
                     "dispatch_swarm_legion" => {
                         swarm_legion_ran = true;
@@ -4889,7 +5899,7 @@ where
                             store,
                             run_id,
                             &cfg,
-                            &target,
+                            &subagent_target,
                             &host_env,
                             &core_state,
                             branches,
@@ -5016,6 +6026,8 @@ where
                                 evidence_path: None,
                                 node_id: Some(new_id.clone()),
                                 elapsed_ms: Some(1),
+                                exit_code: Some(0),
+                                termination_reason: None,
                                 created_at: chrono::Utc::now().to_rfc3339(),
                             });
                         }
@@ -5051,6 +6063,11 @@ where
                             .and_then(Value::as_str)
                             .unwrap_or("已解锁能力")
                             .trim();
+                        let target_location = args_val
+                            .get("target_location")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
                         let detail = args_val
                             .get("detail")
                             .and_then(Value::as_str)
@@ -5061,96 +6078,221 @@ where
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .trim();
-                        if ev_path.is_empty() {
-                            let err_msg = "Zero-Schrödinger 拒绝: report_capability 必须提供真实 evidence_path".to_string();
+                        let resolved_ev = if ev_path.is_empty() {
+                            None
+                        } else {
+                            Some(resolve_workspace_file_path(ws, ev_path, &cfg.shell.wsl_distro))
+                        };
+                        let sha_check = resolved_ev
+                            .as_deref()
+                            .and_then(|p| handler_core::sha256_file_hex(p).ok())
+                            .filter(|(_, size)| *size > 0);
+
+                        if ev_path.is_empty() || sha_check.is_none() {
+                            let err_msg = if ev_path.is_empty() {
+                                "Zero-Schrödinger 拒绝 (H-05): report_capability 必须提供真实可读的 evidence_path（双坐标依据）".to_string()
+                            } else {
+                                format!(
+                                    "Zero-Schrödinger 拒绝 (H-05): 证据文件 `{ev_path}` 不存在、为空或不可读，已中止确认流程"
+                                )
+                            };
                             let item = StepStreamItem {
                                 id: call.id.clone(),
                                 kind: "verify".to_string(),
-                                title: format!("能力上报缺少证据: {label}"),
+                                title: format!("能力上报未通过证据校验: {label}"),
                                 detail: err_msg.clone(),
-                                status: Some("error".to_string()),
+                                status: Some("failed".to_string()),
                                 output_preview: Some(err_msg.clone()),
-                                exit_code: Some(1),
+                                exit_code: None,
                                 verdict_status: Some("rejected".to_string()),
                                 evidence_path: None,
                                 elapsed_ms: Some(1),
                             };
                             (err_msg, item)
                         } else {
-                            wp_step_index += 1;
-                            let mut rec = SessionCapabilityRecord::new(
-                                run_id,
-                                cap_kind,
-                                label,
-                                json!({ "detail": detail, "source": "agent_report" }).to_string(),
-                                ev_path,
-                            );
-                            rec.source_step_id = Some(call.id.clone());
-                            rec.verified_by_jev = true;
-                            let mut cap_node = GraphNode::new(
-                                run_id,
-                                NodeType::Capability,
-                                format!("{} {}", match cap_kind {
-                                    CapabilityKind::Credential => "🔑",
-                                    CapabilityKind::FileRead => "📂",
-                                    CapabilityKind::FileWrite => "✏️",
-                                    CapabilityKind::Endpoint => "🌐",
-                                    CapabilityKind::Secret => "🧩",
-                                    CapabilityKind::Rce => "💻",
-                                }, truncate_preview(label, 52)),
-                                if detail.is_empty() { format!("Evidence: {ev_path}") } else { truncate_preview(detail, 240) },
-                            )
-                            .with_evidence_path(ev_path)
-                            .with_capability_id(rec.id.clone())
-                            .with_parent_nodes(vec![milestone_id.clone()]);
-                            cap_node.verdict_status = Some(handler_core::VerdictStatus::Confirmed);
-                            cap_node.confidence = Some(0.95);
-                            let cid = cap_node.id.clone();
-                            {
-                                let g = store.lock().await;
-                                let _ = g.upsert_session_capability(&rec);
-                                if g.insert_node(&cap_node).is_ok() {
-                                    let _ = g.insert_edge(&GraphEdge::new(
-                                        run_id,
-                                        &milestone_id,
-                                        &cid,
-                                        handler_core::EdgeRelation::Unlocks,
-                                    ));
-                                    prev_milestone_id = Some(milestone_id.clone());
-                                    milestone_id = cid.clone();
-                                }
-                                let _ = g.upsert_execution_step(&ExecutionStepRecord {
+                            let (live_sha256, _byte_len) = sha_check.unwrap();
+                            let resolved_ev_path = resolved_ev.unwrap();
+                            let resolved_ev_str = resolved_ev_path.display().to_string();
+                            let ev_preview = fs::read_to_string(&resolved_ev_path).unwrap_or_default();
+                            if ev_preview.trim().is_empty() {
+                                let err_msg = format!(
+                                    "Zero-Schrödinger 拒绝 (H-05): 读取证据文件 `{ev_path}` 失败或内容为空，已中止确认流程"
+                                );
+                                let item = StepStreamItem {
                                     id: call.id.clone(),
-                                    run_id: run_id.to_string(),
-                                    global_seq: wp_step_index as i64,
-                                    phase: current_wp_stage.clone(),
-                                    step_kind: StepKind::Verify,
-                                    title: format!("解锁能力: {}", truncate_preview(label, 56)),
-                                    detail: truncate_preview(detail, 180),
-                                    status: "done".to_string(),
-                                    evidence_path: Some(ev_path.to_string()),
-                                    node_id: Some(cid.clone()),
+                                    kind: "verify".to_string(),
+                                    title: format!("能力证据读取失败: {label}"),
+                                    detail: err_msg.clone(),
+                                    status: Some("failed".to_string()),
+                                    output_preview: Some(err_msg.clone()),
+                                    exit_code: None,
+                                    verdict_status: Some("rejected".to_string()),
+                                    evidence_path: None,
                                     elapsed_ms: Some(1),
-                                    created_at: chrono::Utc::now().to_rfc3339(),
-                                });
+                                };
+                                (err_msg, item)
+                            } else {
+                                wp_step_index += 1;
+                                // H-05: Initial state is strictly ArtifactReadable (NEVER shortcut verified_by_jev = true / 0.95!).
+                                let mut rec = SessionCapabilityRecord::new(
+                                    run_id,
+                                    cap_kind,
+                                    label,
+                                    json!({
+                                        "detail": detail,
+                                        "target_location": target_location,
+                                        "source": "agent_report",
+                                        "model_generated_summary": true
+                                    })
+                                    .to_string(),
+                                    &resolved_ev_str,
+                                );
+                                rec.source_step_id = Some(call.id.clone());
+                                rec.evidence_sha256 = Some(live_sha256.clone());
+                                rec.verified_by_jev = false;
+                                rec.verification_state = handler_core::VerificationState::ArtifactReadable;
+
+                                // Persist initial ArtifactReadable record (auto-downgrades to NeedsReverify if label existed with a different sha256!)
+                                let persisted_cap = {
+                                    let g = store.lock().await;
+                                    g.upsert_session_capability(&rec).unwrap_or_else(|_| rec.clone())
+                                };
+
+                                // Run independent JEV adjudication (HardGate / `judge` route group with fork_turns = none).
+                                let jev_bound = crate::agent_modes::run_jev_finding_validation_bound(
+                                    state,
+                                    ws,
+                                    store,
+                                    run_id,
+                                    &milestone_id,
+                                    &cfg,
+                                    label,
+                                    "report_capability",
+                                    &ev_preview,
+                                    &resolved_ev_str,
+                                )
+                                .await;
+
+                                let (final_state, final_vid, final_vat) = if let Some((
+                                    handler_core::Verdict::Confirmed { .. },
+                                    ref binding,
+                                )) = jev_bound
+                                {
+                                    let g = store.lock().await;
+                                    let st = g
+                                        .bind_capability_jev_verdict(&persisted_cap.id, binding)
+                                        .unwrap_or(handler_core::VerificationState::ArtifactReadable);
+                                    if st.is_jev_verified() {
+                                        (
+                                            st,
+                                            Some(binding.jev_verdict_id.clone()),
+                                            Some(binding.verified_at.clone()),
+                                        )
+                                    } else {
+                                        (st, None, None)
+                                    }
+                                } else {
+                                    (persisted_cap.verification_state, None, None)
+                                };
+
+                                let mut cap_node = GraphNode::new(
+                                    run_id,
+                                    NodeType::Capability,
+                                    format!("{} {}", match cap_kind {
+                                        CapabilityKind::Credential => "🔑",
+                                        CapabilityKind::FileRead => "📂",
+                                        CapabilityKind::FileWrite => "✏️",
+                                        CapabilityKind::Endpoint => "🌐",
+                                        CapabilityKind::Secret => "🧩",
+                                        CapabilityKind::Rce => "💻",
+                                    }, truncate_preview(label, 52)),
+                                    if detail.is_empty() { format!("Evidence: {ev_path}") } else { truncate_preview(detail, 240) },
+                                )
+                                .with_evidence_path(&resolved_ev_str)
+                                .with_capability_id(persisted_cap.id.clone())
+                                .with_parent_nodes(vec![milestone_id.clone()]);
+                                cap_node.evidence_sha256 = Some(live_sha256);
+                                cap_node.jev_verdict_id = final_vid;
+                                cap_node.verified_at = final_vat;
+                                cap_node.verification_state = Some(final_state);
+                                // H-05: No uncalibrated fixed 0.95 confidence! Only set Confirmed when JevVerified.
+                                cap_node.confidence = None;
+                                cap_node.verdict_status = if final_state.is_jev_verified() {
+                                    Some(handler_core::VerdictStatus::Confirmed)
+                                } else {
+                                    Some(handler_core::VerdictStatus::NeedsVerify)
+                                };
+                                let cid = cap_node.id.clone();
+                                {
+                                    let g = store.lock().await;
+                                    if g.insert_node(&cap_node).is_ok() {
+                                        let _ = g.insert_edge(&GraphEdge::new(
+                                            run_id,
+                                            &milestone_id,
+                                            &cid,
+                                            handler_core::EdgeRelation::Unlocks,
+                                        ));
+                                        prev_milestone_id = Some(milestone_id.clone());
+                                        milestone_id = cid.clone();
+                                    }
+                                    let _ = g.upsert_execution_step(&ExecutionStepRecord {
+                                        id: call.id.clone(),
+                                        run_id: run_id.to_string(),
+                                        global_seq: wp_step_index as i64,
+                                        phase: current_wp_stage.clone(),
+                                        step_kind: StepKind::Verify,
+                                        title: format!(
+                                            "能力上报 ({}): {}",
+                                            final_state.as_str(),
+                                            truncate_preview(label, 52)
+                                        ),
+                                        detail: truncate_preview(detail, 180),
+                                        status: "done".to_string(),
+                                        evidence_path: Some(resolved_ev_str.clone()),
+                                        node_id: Some(cid.clone()),
+                                        elapsed_ms: Some(1),
+                                        exit_code: Some(0),
+                                        termination_reason: None,
+                                        created_at: chrono::Utc::now().to_rfc3339(),
+                                    });
+                                }
+                                let tag = format!("[{}:{}] {label}", cap_kind.as_str(), final_state.as_str());
+                                if !core_state.capabilities.contains(&tag) {
+                                    core_state.capabilities.push(tag);
+                                }
+                                let item = StepStreamItem {
+                                    id: call.id.clone(),
+                                    kind: "verify".to_string(),
+                                    title: format!(
+                                        "能力上报 ({}): {}",
+                                        final_state.as_str(),
+                                        truncate_preview(label, 48)
+                                    ),
+                                    detail: format!("state={} · evidence: {ev_path}", final_state.as_str()),
+                                    status: Some("done".to_string()),
+                                    output_preview: Some(format!(
+                                        "Capability `{}` recorded [state={}] ({ev_path})",
+                                        persisted_cap.id,
+                                        final_state.as_str()
+                                    )),
+                                    exit_code: Some(0),
+                                    verdict_status: Some(if final_state.is_jev_verified() {
+                                        "confirmed".to_string()
+                                    } else {
+                                        "needs_verify".to_string()
+                                    }),
+                                    evidence_path: Some(resolved_ev_str),
+                                    elapsed_ms: Some(1),
+                                };
+                                (
+                                    format!(
+                                        "Capability `{}` recorded in TDG graph with verification_state=`{}`.",
+                                        persisted_cap.id,
+                                        final_state.as_str()
+                                    ),
+                                    item,
+                                )
                             }
-                            let tag = format!("[{}] {label}", cap_kind.as_str());
-                            if !core_state.capabilities.contains(&tag) {
-                                core_state.capabilities.push(tag);
-                            }
-                            let item = StepStreamItem {
-                                id: call.id.clone(),
-                                kind: "verify".to_string(),
-                                title: format!("解锁能力: {}", truncate_preview(label, 52)),
-                                detail: format!("evidence: {ev_path}"),
-                                status: Some("done".to_string()),
-                                output_preview: Some(format!("Capability `{}` recorded ({ev_path})", rec.id)),
-                                exit_code: Some(0),
-                                verdict_status: Some("confirmed".to_string()),
-                                evidence_path: Some(ev_path.to_string()),
-                                elapsed_ms: Some(1),
-                            };
-                            (format!("Capability `{}` recorded and linked in TDG graph.", rec.id), item)
                         }
                     }
                     "report_finding" => {
@@ -5163,26 +6305,47 @@ where
                             .and_then(Value::as_array)
                             .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
                             .unwrap_or_default();
-                        if f_ev.is_empty() {
-                            let err_msg = "Zero-Schrödinger 拒绝: report_finding 必须提供真实 evidence_path".to_string();
+                        let resolved_f_ev = if f_ev.is_empty() {
+                            None
+                        } else {
+                            Some(resolve_workspace_file_path(ws, f_ev, &cfg.shell.wsl_distro))
+                        };
+                        let f_sha_check = resolved_f_ev
+                            .as_deref()
+                            .and_then(|p| handler_core::sha256_file_hex(p).ok())
+                            .filter(|(_, size)| *size > 0);
+                        let f_ev_content = resolved_f_ev
+                            .as_deref()
+                            .and_then(|p| fs::read_to_string(p).ok())
+                            .filter(|s| !s.trim().is_empty());
+
+                        if f_ev.is_empty() || f_sha_check.is_none() || f_ev_content.is_none() {
+                            let err_msg = if f_ev.is_empty() {
+                                "Zero-Schrödinger 拒绝 (H-05): report_finding 必须提供真实可读的 evidence_path".to_string()
+                            } else {
+                                format!(
+                                    "Zero-Schrödinger 拒绝 (H-05): 证据文件 `{f_ev}` 不存在、为空或读取失败，禁止回退使用模型摘要进行裁决"
+                                )
+                            };
                             let item = StepStreamItem {
                                 id: call.id.clone(),
                                 kind: "verdict".to_string(),
-                                title: format!("战果上报缺少证据: {f_title}"),
+                                title: format!("战果上报未通过证据校验: {f_title}"),
                                 detail: err_msg.clone(),
-                                status: Some("error".to_string()),
+                                status: Some("failed".to_string()),
                                 output_preview: Some(err_msg.clone()),
-                                exit_code: Some(1),
+                                exit_code: None,
                                 verdict_status: Some("rejected".to_string()),
                                 evidence_path: None,
                                 elapsed_ms: Some(1),
                             };
                             (err_msg, item)
                         } else {
+                            let (live_sha256, _) = f_sha_check.unwrap();
+                            let ev_preview = f_ev_content.unwrap();
+                            let resolved_f_ev_str = resolved_f_ev.unwrap().display().to_string();
                             wp_step_index += 1;
-                            let ev_preview = fs::read_to_string(resolve_workspace_file_path(ws, f_ev, &cfg.shell.wsl_distro))
-                                .unwrap_or_else(|_| f_summary.to_string());
-                            let jev_verdict = run_jev_finding_validation(
+                            let jev_bound = crate::agent_modes::run_jev_finding_validation_bound(
                                 state,
                                 ws,
                                 store,
@@ -5192,23 +6355,47 @@ where
                                 f_title,
                                 "report_finding",
                                 &ev_preview,
-                                f_ev,
+                                &resolved_f_ev_str,
                             )
                             .await;
-                            let v_status = jev_verdict
-                                .as_ref()
-                                .map(|v| v.status())
-                                .unwrap_or(handler_core::VerdictStatus::NeedsVerify);
+                            let (v_status, final_ver_state, final_vid, final_vat) = match &jev_bound {
+                                Some((v, binding)) => {
+                                    let (vs, _) = handler_core::evaluate_verification_state(
+                                        &resolved_f_ev_str,
+                                        if v.is_confirmed() { Some(binding) } else { None },
+                                    );
+                                    if vs.is_jev_verified() {
+                                        (
+                                            handler_core::VerdictStatus::Confirmed,
+                                            vs,
+                                            Some(binding.jev_verdict_id.clone()),
+                                            Some(binding.verified_at.clone()),
+                                        )
+                                    } else {
+                                        (v.status(), vs, None, None)
+                                    }
+                                }
+                                None => (
+                                    handler_core::VerdictStatus::NeedsVerify,
+                                    handler_core::VerificationState::ArtifactReadable,
+                                    None,
+                                    None,
+                                ),
+                            };
                             let mut f_node = GraphNode::new(
                                 run_id,
                                 NodeType::Finding,
                                 format!("[{}] {}", f_sev.to_uppercase(), truncate_preview(f_title, 54)),
                                 truncate_preview(f_summary, 280),
                             )
-                            .with_evidence_path(f_ev)
+                            .with_evidence_path(&resolved_f_ev_str)
                             .with_parent_nodes(if req_caps.is_empty() { vec![milestone_id.clone()] } else { req_caps.clone() });
                             f_node.verdict_status = Some(v_status);
-                            f_node.confidence = jev_verdict.as_ref().map(|v| v.confidence()).or(Some(0.75));
+                            f_node.confidence = None; // H-05: use verification_state badges instead of uncalibrated fixed scores
+                            f_node.evidence_sha256 = Some(live_sha256);
+                            f_node.jev_verdict_id = final_vid;
+                            f_node.verified_at = final_vat;
+                            f_node.verification_state = Some(final_ver_state);
                             let fid = f_node.id.clone();
                             {
                                 let g = store.lock().await;
@@ -5217,10 +6404,9 @@ where
                                 let duplicate_finding = existing_nodes.iter().find(|n| {
                                     n.node_type == NodeType::Finding
                                         && (n.title.to_ascii_lowercase().contains(&norm_f)
-                                            || n.evidence_path.as_deref() == Some(f_ev))
+                                            || n.evidence_path.as_deref() == Some(resolved_f_ev_str.as_str()))
                                 });
                                 let effective_fid = if let Some(dup) = duplicate_finding {
-                                    // Reuse existing finding node ID instead of cluttering the attack graph with duplicates
                                     dup.id.clone()
                                 } else {
                                     if g.insert_node(&f_node).is_ok() {
@@ -5249,28 +6435,41 @@ where
                                     global_seq: wp_step_index as i64,
                                     phase: "jev_validation".to_string(),
                                     step_kind: StepKind::Verdict,
-                                    title: format!("战果裁决 ({}): {}", v_status.as_str(), truncate_preview(f_title, 48)),
+                                    title: format!(
+                                        "战果裁决 ({}): {}",
+                                        final_ver_state.as_str(),
+                                        truncate_preview(f_title, 48)
+                                    ),
                                     detail: truncate_preview(f_summary, 180),
                                     status: "done".to_string(),
-                                    evidence_path: Some(f_ev.to_string()),
+                                    evidence_path: Some(resolved_f_ev_str.clone()),
                                     node_id: Some(effective_fid),
                                     elapsed_ms: Some(1),
+                                    exit_code: Some(0),
+                                    termination_reason: None,
                                     created_at: chrono::Utc::now().to_rfc3339(),
                                 });
                             }
-                            if v_status == handler_core::VerdictStatus::Confirmed {
+                            if final_ver_state.is_jev_verified() {
                                 core_state.confirmed_anchors.push(StateAnchor {
                                     node_id: fid.clone(),
                                     title: f_title.to_string(),
                                     summary: truncate_preview(f_summary, 120),
-                                    evidence_path: Some(f_ev.to_string()),
+                                    evidence_path: Some(resolved_f_ev_str.clone()),
                                 });
                             }
                             let item = StepStreamItem {
                                 id: call.id.clone(),
                                 kind: "verdict".to_string(),
-                                title: format!("战果裁决 ({}): {}", v_status.as_str(), truncate_preview(f_title, 48)),
-                                detail: format!("severity={f_sev} · evidence={f_ev}"),
+                                title: format!(
+                                    "战果裁决 ({}): {}",
+                                    final_ver_state.as_str(),
+                                    truncate_preview(f_title, 48)
+                                ),
+                                detail: format!(
+                                    "severity={f_sev} · state={} · evidence={f_ev}",
+                                    final_ver_state.as_str()
+                                ),
                                 status: Some("done".to_string()),
                                 output_preview: Some(f_summary.to_string()),
                                 exit_code: Some(0),
@@ -5371,7 +6570,14 @@ where
                     http_probe_streak += 1;
                 } else if matches!(
                     call.name.as_str(),
-                    "delegate_to_worker" | "dispatch_swarm_legion" | "run_shell" | "Write" | "write_file"
+                    "delegate_to_worker"
+                    | "dispatch_swarm_legion"
+                    | "spawn_agent"
+                    | "followup_task"
+                    | "spawn_agent_lane"
+                    | "run_shell"
+                    | "Write"
+                    | "write_file"
                 ) {
                     http_probe_streak = 0;
                 }
@@ -5395,7 +6601,7 @@ where
                             .trim();
                         matches!(p, "." | "artifacts" | "scratch" | "reports" | "")
                     }
-                    "check_background_task" => true,
+                    "check_background_task" | "poll_agent_lanes" | "wait_agent" | "list_agents" => true,
                     _ => false,
                 };
 
@@ -5441,6 +6647,8 @@ where
                         evidence_path: step_item.evidence_path.clone(),
                         node_id: Some(milestone_id.clone()),
                         elapsed_ms: step_item.elapsed_ms,
+                        exit_code: step_item.exit_code,
+                        termination_reason: None,
                         created_at: chrono::Utc::now().to_rfc3339(),
                     });
                 }
@@ -5750,7 +6958,7 @@ where
                     .join("、");
                 match exec_mode {
                     ExecutionMode::MasterWorker => format!(
-                        "Speculative Fan-Out 自动并发触发：刚刚解锁了 {} 个独立高价值攻击面（{preview_list}）。请立即在同一轮并发调用 3–4 个 `delegate_to_worker`（组合内置专家与外部 CLI{cli_hint}）分别推进这些独立接口，Handler 将自动去重并在首胜确认后触发早停！",
+                        "Speculative Fan-Out 自动并发触发：刚刚解锁了 {} 个独立高价值攻击面（{preview_list}）。请立即在同一轮并发调用 2–4 个 `delegate_to_worker`（内置专家子智能体 + legion Soldier 槽位）分别推进这些独立接口，Handler 将自动去重并在首胜确认后触发早停！",
                         discovered_surfaces.len()
                     ),
                     ExecutionMode::Swarm => format!(
@@ -5764,23 +6972,22 @@ where
                 http_probe_streak = 0;
                 solo_commander_turns = 0;
                 match exec_mode {
-                    ExecutionMode::MasterWorker => format!(
-                        "效率守卫触发：你已连续发起多次单条 `kali_http_request`。当前处于【主从模式】，请立即停止逐条手工 HTTP 探测，改用 `delegate_to_worker` 将批量探测、代码审计或利用构造并行委派给内置专家或外部 CLI{cli_hint}（同轮支持并发最多 16 个子任务）！"
-                    ),
+                    ExecutionMode::MasterWorker =>
+                        "效率守卫触发：你已连续发起多次单条 HTTP 探测。当前处于【主从模式】，请停止逐条手工发包，改用 `delegate_to_worker` 将批量探测或分析并行委派给内置专家子智能体（或编写单次批量脚本）！".to_string(),
                     ExecutionMode::Swarm => format!(
-                        "效率守卫触发：你已连续发起多次单条 `kali_http_request`。当前处于【集群模式】，请立即调用 `dispatch_swarm_legion` 并行拉起 2-16 个专家/外部 CLI 分支{cli_hint}，让多智能体并发推进，不要继续单线程逐条发包！"
+                        "效率守卫触发：你已连续发起多次单条 HTTP 探测。当前处于【集群模式】，请立即调用 `dispatch_swarm_legion` 并行拉起 2-16 个专家/外部 CLI 分支{cli_hint}，让多智能体并发推进！"
                     ),
-                    _ => "效率守卫触发：你已连续发起多次单条 `kali_http_request`。请停止逐条发包，立即在 `scratch/` 编写简短 Python 批量探测脚本并用 `run_shell` 一次性测完所有候选！".to_string(),
+                    _ => "效率守卫触发：你已连续发起多次单条 HTTP 探测。请停止逐条发包，立即在 `scratch/` 编写简短 Python 批量探测脚本并用 `run_shell` 一次性测完所有候选！".to_string(),
                 }
             } else {
                 solo_delegation_nudges += 1;
                 solo_commander_turns = 0;
                 match exec_mode {
                     ExecutionMode::MasterWorker => format!(
-                        "多 Agent 协同守卫触发：你已连续 {solo_delegation_nudges} 个阶段单线程自己执行命令/脚本。当前处于【主从模式】，请立即把并行的漏洞假设、代码审计、WAF 绕过或 PoC 验证拆分，在同轮并行调用多个 `delegate_to_worker`（内置专家 + 外部 CLI{cli_hint}，例如用 `grok`/`codex`/`claude`/`cyberstrike` 并行审计与验证），发挥多智能体并发加速效果！"
+                        "多 Agent 协同守卫触发：你已连续 {solo_delegation_nudges} 个阶段单线程自己执行命令/脚本。当前处于【主从模式】，请将独立假设与核验任务拆分，通过 `delegate_to_worker` / `spawn_agent` / `followup_task` 委派给内置专家子智能体（`legion` Soldier 槽位）并发推进！"
                     ),
                     ExecutionMode::Swarm => format!(
-                        "多 Agent 协同守卫触发：你已连续多个轮次单线程推进（未拉起新集群波次）。当前处于【集群模式】，请立即调用 `dispatch_swarm_legion` 拉起新一波 2-8 个互不重叠的并行分支（组合内置专家与外部 CLI{cli_hint}，积极调度 `grok`、`codex`、`claude`、`cyberstrike` 等），不要把所有脚本试错都堆在主线程！"
+                        "多 Agent 协同守卫触发：你已连续多个轮次单线程推进（未拉起新集群波次）。当前处于【集群模式】，请立即调用 `dispatch_swarm_legion` 或 `spawn_agent` 拉起新一波互不重叠的并行分支（组合内置专家与外部 CLI{cli_hint}），不要把所有试错都堆在主线程！"
                     ),
                     _ => String::new(),
                 }
@@ -5875,6 +7082,9 @@ where
             }
         }
     }
+
+    // Ensure any lingering background async Swarm lanes are gracefully cancelled on run exit.
+    lane_manager.cancel_all();
 
     let elapsed_ms = task_started.elapsed().as_millis() as u64;
     let was_cancelled = cancel.is_cancelled();

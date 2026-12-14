@@ -740,6 +740,8 @@ pub struct McpServerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutingStrategy {
+    /// Delegent tiered commander/soldier routing (`design-v0-6-5.md` §4.1).
+    DelegentTiered,
     QuotaFirst,
     #[default]
     SpeedFirst,
@@ -751,6 +753,7 @@ pub enum RoutingStrategy {
 impl RoutingStrategy {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "delegent_tiered" | "delegent" | "tiered" => Some(Self::DelegentTiered),
             "quota_first" => Some(Self::QuotaFirst),
             "speed_first" => Some(Self::SpeedFirst),
             "drain_then_switch" => Some(Self::DrainThenSwitch),
@@ -762,6 +765,7 @@ impl RoutingStrategy {
 
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::DelegentTiered => "delegent_tiered",
             Self::QuotaFirst => "quota_first",
             Self::SpeedFirst => "speed_first",
             Self::DrainThenSwitch => "drain_then_switch",
@@ -771,9 +775,91 @@ impl RoutingStrategy {
     }
 }
 
+/// Explicit Delegent role slot for routing group members (`design-v0-6-5.md` §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteMemberRole {
+    Commander,
+    Soldier,
+    #[default]
+    General,
+}
+
+impl RouteMemberRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Commander => "commander",
+            Self::Soldier => "soldier",
+            Self::General => "general",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "commander" | "leader" | "planner" => Some(Self::Commander),
+            "soldier" | "worker" | "runner" => Some(Self::Soldier),
+            "general" | "default" | "" => Some(Self::General),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical v0.6.5 route group member DTO (`design-v0-6-5.md` §4.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteGroupMember {
+    pub id: String,
+    pub provider_id: String,
+    pub model_id: String,
+    #[serde(default)]
+    pub role: RouteMemberRole,
+    #[serde(default = "default_member_weight")]
+    pub weight: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Canonical v0.6.5 route group DTO (`design-v0-6-5.md` §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_builtin: bool,
+    pub strategy: RoutingStrategy,
+    #[serde(default)]
+    pub members: Vec<RouteGroupMember>,
+}
+
+fn default_member_weight() -> u32 {
+    100
+}
+
+/// Built-in core routing group IDs in v0.6.5 (`legion` / `judge` / `local`).
+pub const BUILTIN_ROUTE_GROUP_IDS: &[&str] = &["legion", "judge", "local"];
+
+/// Legacy hardware-bound default preset IDs automatically migrated & pruned in v0.6.5.
+pub const LEGACY_ROUTE_PRESET_IDS: &[&str] = &[
+    "deep_audit",
+    "offline_solo",
+    "profile_5060_coder_q1",
+    "profile_5060_linking_mini",
+    "profile_5080_groy_m",
+    "ultra-judge",
+    "web_assault",
+];
+
+pub fn is_builtin_route_group(id: &str) -> bool {
+    let low = id.trim().to_ascii_lowercase();
+    BUILTIN_ROUTE_GROUP_IDS.iter().any(|b| *b == low)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGroupConfig {
     pub strategy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_builtin: bool,
     #[serde(default)]
     pub members: Vec<AgentMemberConfig>,
 }
@@ -792,7 +878,7 @@ fn default_max_output_tokens() -> usize {
     2048
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMemberConfig {
     pub kind: String,
     #[serde(default)]
@@ -819,6 +905,218 @@ pub struct AgentMemberConfig {
     pub priority: Option<u32>,
     #[serde(default)]
     pub api_key_ref: Option<String>,
+    #[serde(default)]
+    pub role: RouteMemberRole,
+    #[serde(default = "default_member_weight")]
+    pub weight: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Builds default configuration for one of the 3 built-in v0.6.5 routing groups (`legion` / `judge` / `local`).
+pub fn default_builtin_route_group(
+    id: &str,
+    providers: &BTreeMap<String, ProviderConfig>,
+) -> Option<AgentGroupConfig> {
+    let mut local_members = Vec::new();
+    let mut cloud_members = Vec::new();
+    for (pid, pcfg) in providers {
+        let is_local = pcfg.is_loopback();
+        if pcfg.models.is_empty() {
+            if is_local && pid == "strata_local" {
+                local_members.push((pid.clone(), "qwen3.8-flash-next-gyro-m".to_string()));
+            }
+        } else {
+            for m in &pcfg.models {
+                if !m.trim().is_empty() {
+                    if is_local {
+                        local_members.push((pid.clone(), m.trim().to_string()));
+                    } else {
+                        cloud_members.push((pid.clone(), m.trim().to_string()));
+                    }
+                }
+            }
+        }
+    }
+    if local_members.is_empty() {
+        local_members.push(("strata_local".to_string(), "qwen3.8-flash-next-gyro-m".to_string()));
+    }
+    let make_member = |prov: String, model: String, role: RouteMemberRole, weight: u32| {
+        AgentMemberConfig {
+            kind: "native_llm".to_string(),
+            id: None,
+            provider: prov,
+            model,
+            max_ctx: 262_144,
+            max_output_tokens: 16_384,
+            adapter: None,
+            exec_env: None,
+            max_concurrency: None,
+            specialties: Vec::new(),
+            quota_limit: None,
+            priority: None,
+            api_key_ref: None,
+            role,
+            weight,
+            enabled: true,
+        }
+    };
+
+    match id.trim().to_ascii_lowercase().as_str() {
+        "legion" => {
+            let mut members = Vec::new();
+            if let Some((cp, cm)) = cloud_members.first().cloned() {
+                members.push(make_member(cp, cm, RouteMemberRole::Commander, 100));
+                if let Some((sp, sm)) = cloud_members.get(1).cloned().or_else(|| local_members.first().cloned()) {
+                    members.push(make_member(sp, sm, RouteMemberRole::Soldier, 100));
+                }
+            } else {
+                let (lp, lm) = local_members[0].clone();
+                members.push(make_member(lp.clone(), lm.clone(), RouteMemberRole::Commander, 100));
+                let (sp, sm) = local_members.get(1).cloned().unwrap_or((lp, lm));
+                members.push(make_member(sp, sm, RouteMemberRole::Soldier, 100));
+            }
+            Some(AgentGroupConfig {
+                strategy: RoutingStrategy::DelegentTiered.as_str().to_string(),
+                display_name: Some("军团主力组 (Legion)".to_string()),
+                is_builtin: true,
+                members,
+            })
+        }
+        "judge" => {
+            let (jp, jm) = cloud_members
+                .get(1)
+                .or_else(|| cloud_members.first())
+                .or_else(|| local_members.first())
+                .cloned()
+                .unwrap_or_else(|| ("strata_local".to_string(), "qwen3.8-flash-next-gyro-m".to_string()));
+            Some(AgentGroupConfig {
+                strategy: RoutingStrategy::Fallback.as_str().to_string(),
+                display_name: Some("独立裁决组 (Judge)".to_string()),
+                is_builtin: true,
+                members: vec![make_member(jp, jm, RouteMemberRole::General, 100)],
+            })
+        }
+        "local" => {
+            let members = local_members
+                .into_iter()
+                .map(|(lp, lm)| make_member(lp, lm, RouteMemberRole::General, 100))
+                .collect();
+            Some(AgentGroupConfig {
+                strategy: RoutingStrategy::SpeedFirst.as_str().to_string(),
+                display_name: Some("本地离线组 (Local)".to_string()),
+                is_builtin: true,
+                members,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Idempotent v0.6.5 routing group migration (`design-v0-6-5.md` §4.2):
+/// 1. Harvests surviving local models from legacy `offline_solo` / `profile_*` presets into `local`.
+/// 2. Harvests surviving judge models from `ultra-judge` into `judge`.
+/// 3. Removes the 7 legacy hardware-bound preset IDs while preserving EVERY user custom route group.
+/// 4. Ensures built-in `legion` (`delegent_tiered`), `judge`, and `local` exist and are tagged `is_builtin = true`.
+pub fn migrate_legacy_route_groups_v065(cfg: &mut GlobalConfig) -> bool {
+    let mut changed = false;
+    let mut migrated_local: Vec<AgentMemberConfig> = Vec::new();
+    let mut migrated_judge: Vec<AgentMemberConfig> = Vec::new();
+    let mut seen_local = std::collections::HashSet::<(String, String)>::new();
+
+    for legacy_id in LEGACY_ROUTE_PRESET_IDS {
+        if let Some(grp) = cfg.agent_groups.remove(*legacy_id) {
+            changed = true;
+            for mut m in grp.members {
+                if m.kind != "native_llm" || m.model.trim().is_empty() {
+                    continue;
+                }
+                let is_local = cfg
+                    .providers
+                    .get(&m.provider)
+                    .map(ProviderConfig::is_loopback)
+                    .unwrap_or_else(|| m.provider == "strata_local");
+                if *legacy_id == "ultra-judge" {
+                    m.role = RouteMemberRole::General;
+                    migrated_judge.push(m);
+                } else if (*legacy_id == "offline_solo" || legacy_id.starts_with("profile_"))
+                    && is_local
+                {
+                    let key = (m.provider.clone(), m.model.clone());
+                    if seen_local.insert(key) {
+                        m.role = RouteMemberRole::General;
+                        migrated_local.push(m);
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure `local` exists and receives migrated surviving local models
+    if !cfg.agent_groups.contains_key("local") {
+        if let Some(mut local_grp) = default_builtin_route_group("local", &cfg.providers) {
+            if !migrated_local.is_empty() {
+                local_grp.members = migrated_local;
+            }
+            cfg.agent_groups.insert("local".to_string(), local_grp);
+            changed = true;
+        }
+    } else if !migrated_local.is_empty() {
+        if let Some(local_grp) = cfg.agent_groups.get_mut("local") {
+            let existing: std::collections::HashSet<(String, String)> = local_grp
+                .members
+                .iter()
+                .map(|m| (m.provider.clone(), m.model.clone()))
+                .collect();
+            for m in migrated_local {
+                if !existing.contains(&(m.provider.clone(), m.model.clone())) {
+                    local_grp.members.push(m);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Ensure `judge` exists and receives migrated judge members if present
+    if !cfg.agent_groups.contains_key("judge") {
+        if let Some(mut judge_grp) = default_builtin_route_group("judge", &cfg.providers) {
+            if !migrated_judge.is_empty() {
+                judge_grp.members = migrated_judge;
+            }
+            cfg.agent_groups.insert("judge".to_string(), judge_grp);
+            changed = true;
+        }
+    }
+
+    // Ensure `legion` exists
+    if !cfg.agent_groups.contains_key("legion") {
+        if let Some(legion_grp) = default_builtin_route_group("legion", &cfg.providers) {
+            cfg.agent_groups.insert("legion".to_string(), legion_grp);
+            changed = true;
+        }
+    }
+
+    // Tag all 3 builtin groups cleanly
+    for bid in BUILTIN_ROUTE_GROUP_IDS {
+        if let Some(g) = cfg.agent_groups.get_mut(*bid) {
+            if !g.is_builtin {
+                g.is_builtin = true;
+                changed = true;
+            }
+        }
+    }
+
+    // Retarget legacy `group/ultra-judge` judge chain reference to `group/judge`
+    for entry in &mut cfg.judge.chain {
+        if let JudgeBackendConfig::GeneralLlm { routing_group, .. } = &mut entry.backend {
+            if routing_group == "group/ultra-judge" || routing_group == "ultra-judge" {
+                *routing_group = "group/judge".to_string();
+                changed = true;
+            }
+        }
+    }
+
+    changed
 }
 
 /// Returns the Handler home directory, honoring `HANDLER_HOME` when set and non-empty

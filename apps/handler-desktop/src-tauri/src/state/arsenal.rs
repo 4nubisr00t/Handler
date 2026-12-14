@@ -331,6 +331,12 @@ impl DesktopState {
         let handler_home = self.handler_home();
         let user_home = &self.user_home_dir;
         let stash = crate::agent_wiring::load_agent_stash(&handler_home);
+        let orch_db = self.orchestration_db_path();
+        let cap_store = if orch_db.is_file() {
+            handler_store::GraphStore::open(&orch_db).ok()
+        } else {
+            None
+        };
         let mut out = Vec::with_capacity(specs.len() + custom.len());
         for (id, label, binary, env, tags, cap, is_custom) in specs.drain(..) {
             let on_host = host_installed_set.contains(binary);
@@ -345,9 +351,8 @@ impl DesktopState {
             };
             let enabled = !disabled.contains(id);
             let binding = bindings.get(id);
-            let gateway_bound = binding
-                .map(|b| b.bound)
-                .unwrap_or_else(|| installed && cap == "full_gateway");
+            // H-02: Never infer full capability solely from preset `full_gateway` + installed.
+            let gateway_bound = binding.map(|b| b.bound).unwrap_or(false);
             let wiring_mode = binding
                 .and_then(|b| b.wiring_mode.clone())
                 .unwrap_or_else(|| "env_isolated".to_string());
@@ -362,6 +367,30 @@ impl DesktopState {
                 &stash,
                 user_home,
             );
+            let obs_version = versions.get(id).cloned();
+            let is_ephemeral = matches!(id, "codex" | "grok");
+            let mut matrix = cap_store
+                .as_ref()
+                .and_then(|s| s.get_external_agent_capability(id).ok().flatten())
+                .unwrap_or_else(|| {
+                    handler_core::ExternalAgentCapabilityMatrix::unknown_for(
+                        installed,
+                        obs_version.clone(),
+                        is_ephemeral,
+                    )
+                });
+            matrix.installed = installed;
+            matrix.routed =
+                gateway_bound || matches!(drift.drift_status.as_str(), "wired" | "env_isolated");
+            if is_ephemeral {
+                matrix.session_profile = "ephemeral".to_string();
+                matrix.supports_session_resume = false;
+            }
+            if !installed {
+                matrix.authenticated = handler_core::CapabilityProbeState::Unsupported;
+                matrix.verified = handler_core::CapabilityProbeState::Unknown;
+            }
+            matrix.invalidate_if_version_changed(obs_version.as_deref());
             out.push(ExternalAgentStatusDto {
                 id: id.to_string(),
                 label: label.to_string(),
@@ -375,7 +404,7 @@ impl DesktopState {
                 bound_model,
                 gateway_endpoint: endpoint.clone(),
                 config_snippet: snippet,
-                version: versions.get(id).cloned(),
+                version: obs_version,
                 is_custom,
                 wiring_mode,
                 drift_status: drift.drift_status,
@@ -383,6 +412,7 @@ impl DesktopState {
                 magpie_detected: drift.magpie_detected,
                 config_path: drift.config_path,
                 install_command: drift.install_command,
+                capability_matrix: Some(matrix),
             });
         }
 
@@ -406,7 +436,7 @@ impl DesktopState {
             };
             let enabled = !disabled.contains(&ca.id);
             let binding = bindings.get(&ca.id);
-            let gateway_bound = binding.map(|b| b.bound).unwrap_or(true);
+            let gateway_bound = binding.map(|b| b.bound).unwrap_or(false);
             let wiring_mode = binding
                 .and_then(|b| b.wiring_mode.clone())
                 .unwrap_or_else(|| "env_isolated".to_string());
@@ -421,6 +451,21 @@ impl DesktopState {
                 &stash,
                 user_home,
             );
+            let obs_version = versions.get(&ca.id).cloned();
+            let mut matrix = cap_store
+                .as_ref()
+                .and_then(|s| s.get_external_agent_capability(&ca.id).ok().flatten())
+                .unwrap_or_else(|| {
+                    handler_core::ExternalAgentCapabilityMatrix::unknown_for(
+                        installed,
+                        obs_version.clone(),
+                        false,
+                    )
+                });
+            matrix.installed = installed;
+            matrix.routed =
+                gateway_bound || matches!(drift.drift_status.as_str(), "wired" | "env_isolated");
+            matrix.invalidate_if_version_changed(obs_version.as_deref());
             out.push(ExternalAgentStatusDto {
                 id: ca.id.clone(),
                 label: ca.label.clone(),
@@ -434,7 +479,7 @@ impl DesktopState {
                 bound_model,
                 gateway_endpoint: endpoint.clone(),
                 config_snippet: snippet,
-                version: versions.get(&ca.id).cloned(),
+                version: obs_version,
                 is_custom: true,
                 wiring_mode,
                 drift_status: drift.drift_status,
@@ -442,12 +487,21 @@ impl DesktopState {
                 magpie_detected: drift.magpie_detected,
                 config_path: drift.config_path,
                 install_command: drift.install_command,
+                capability_matrix: Some(matrix),
             });
         }
         out
     }
 
     pub fn toggle_external_agent(&self, agent_id: &str, enabled: bool) -> Vec<ExternalAgentStatusDto> {
+        let handler_home = self.handler_home();
+        if !enabled {
+            let _ = crate::agent_wiring::disconnect_and_restore_agent(
+                agent_id,
+                &handler_home,
+                &self.user_home_dir,
+            );
+        }
         {
             let mut disabled = self.disabled_external_agents.lock().unwrap_or_else(|e| e.into_inner());
             if enabled {
@@ -456,10 +510,31 @@ impl DesktopState {
                 disabled.insert(agent_id.to_string());
             }
         }
-        {
+        let reapply_takeover = {
             let mut bindings = self.agent_gateway_bindings.lock().unwrap_or_else(|e| e.into_inner());
             let entry = bindings.entry(agent_id.to_string()).or_default();
             entry.enabled = Some(enabled);
+            if !enabled {
+                entry.bound = false;
+                None
+            } else if entry.bound && entry.wiring_mode.as_deref() == Some("global_takeover") {
+                Some(entry.model.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(bound_model) = reapply_takeover {
+            let endpoint = format!(
+                "http://{}/v1",
+                self.gateway_listen.lock().unwrap_or_else(|e| e.into_inner())
+            );
+            let _ = crate::agent_wiring::apply_global_takeover(
+                agent_id,
+                &endpoint,
+                bound_model.as_deref(),
+                &handler_home,
+                &self.user_home_dir,
+            );
         }
         self.save_arsenal_disk_state();
         self.detect_external_agents()
@@ -502,7 +577,8 @@ impl DesktopState {
 
         let handler_home = self.handler_home();
         let endpoint = format!("http://{}/v1", self.gateway_listen.lock().unwrap_or_else(|e| e.into_inner()));
-        if req.gateway_bound && next_mode == "global_takeover" {
+        let is_enabled = req.enabled.unwrap_or(true);
+        if req.gateway_bound && is_enabled && next_mode == "global_takeover" {
             crate::agent_wiring::apply_global_takeover(
                 id,
                 &endpoint,
@@ -510,7 +586,7 @@ impl DesktopState {
                 &handler_home,
                 &self.user_home_dir,
             )?;
-        } else if !req.gateway_bound || next_mode == "env_isolated" {
+        } else if !req.gateway_bound || !is_enabled || next_mode == "env_isolated" {
             let _ = crate::agent_wiring::disconnect_and_restore_agent(
                 id,
                 &handler_home,
@@ -574,8 +650,21 @@ impl DesktopState {
         workspace_path: Option<&Path>,
         model_override: Option<&str>,
     ) -> anyhow::Result<AgentDispatchResultDto> {
-        self.dispatch_to_agent_streaming(agent_id, prompt, workspace_path, model_override, 120, |_| {})
-            .await
+        let ceiling = handler_core::PermissionCeiling::from_jev_guard_mode(
+            lock_or_recover(&self.config).judge.default_jev_guard_mode,
+        );
+        self.dispatch_to_agent_with_context(
+            agent_id,
+            prompt,
+            workspace_path,
+            model_override,
+            480,
+            ceiling,
+            None,
+            Some("cluster_ext"),
+            |_| {},
+        )
+        .await
     }
 
     /// Streaming variant of `dispatch_to_agent`: parses live NDJSON tool calls & reasoning progress
@@ -587,6 +676,44 @@ impl DesktopState {
         workspace_path: Option<&Path>,
         model_override: Option<&str>,
         timeout_secs: u64,
+        on_step: F,
+    ) -> anyhow::Result<AgentDispatchResultDto>
+    where
+        F: FnMut(StepStreamItem) + Send + 'static,
+    {
+        let ceiling = handler_core::PermissionCeiling::from_jev_guard_mode(
+            lock_or_recover(&self.config).judge.default_jev_guard_mode,
+        );
+        self.dispatch_to_agent_with_context(
+            agent_id,
+            prompt,
+            workspace_path,
+            model_override,
+            timeout_secs,
+            ceiling,
+            None,
+            Some("cluster_ext"),
+            on_step,
+        )
+        .await
+    }
+
+    /// Full v0.6.5 Cluster External CLI dispatcher enforcing:
+    /// - H-07: `PermissionCeiling` pre-check (refuses launch in `ReadOnly`/`RequestReview` rather than silently bypassing approvals; only adds bypass flags in `Turbo`), `cmd.env_clear()` + allowlist;
+    /// - Module 1 (3.A): Dual-path `HostExecContext` consistency (WSL native preferred; Windows fallback injects `HostCommandWrapper` + `/mcp?profile=`);
+    /// - H-06: Isolated process group + confirmed process-tree teardown;
+    /// - H-04: Honest `LaneOutcome` preserving `partial_output` with `exit_code = None` on timeout.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dispatch_to_agent_with_context<F>(
+        &self,
+        agent_id: &str,
+        prompt: &str,
+        workspace_path: Option<&Path>,
+        model_override: Option<&str>,
+        timeout_secs: u64,
+        permission_ceiling: handler_core::PermissionCeiling,
+        host_ctx: Option<&handler_core::HostExecContext>,
+        mcp_profile: Option<&str>,
         on_step: F,
     ) -> anyhow::Result<AgentDispatchResultDto>
     where
@@ -620,8 +747,41 @@ impl DesktopState {
         let gw_listen = self.gateway_listen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let endpoint = format!("http://{gw_listen}/v1");
         let lower = id.to_ascii_lowercase();
-        // Always route external CLIs through Handler's unified local gateway using the active Handler model/route
-        // (or user's explicit bound routing group / model override when configured).
+        let profile_slug = mcp_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("cluster_ext");
+        let mcp_profile_url = format!("http://{gw_listen}/mcp?profile={profile_slug}");
+
+        // H-07: enforce PermissionCeiling before launching any external CLI.
+        // External CLIs cannot natively guarantee ReadOnly or interactive RequestReview without bypassing permissions.
+        let effective_ceiling = host_ctx
+            .map(|h| permission_ceiling.restrict(h.permission_ceiling))
+            .unwrap_or(permission_ceiling);
+        let ceiling_decision = effective_ceiling.evaluate_action(
+            handler_core::ToolActionCategory::ExternalCli,
+            workspace_path,
+            workspace_path,
+        );
+        if !ceiling_decision.allowed {
+            let reason = format!(
+                "已拒绝启动外部 CLI `{binary}`：{}",
+                ceiling_decision.reason
+            );
+            return Ok(AgentDispatchResultDto {
+                agent_id: id.to_string(),
+                command_preview: format!("{binary} [BLOCKED by PermissionCeiling({})]", effective_ceiling.as_str()),
+                gateway_endpoint: endpoint,
+                env_preview: BTreeMap::new(),
+                exit_code: None,
+                output: reason.clone(),
+                used_live_cli: false,
+                steps: Vec::new(),
+                lane_outcome: Some(handler_core::LaneOutcome::failed(None, reason, None, Vec::new())),
+                termination_record: None,
+            });
+        }
+
         let gw_model_id = bound_model
             .as_deref()
             .map(str::trim)
@@ -630,12 +790,33 @@ impl DesktopState {
             .to_string();
         let mut env_map =
             handler_swarm::unified_gateway_env(id, &endpoint, Some(&gw_model_id));
+        env_map.insert("HANDLER_GATEWAY_URL".to_string(), format!("http://{gw_listen}"));
+        env_map.insert("HANDLER_RUN_TOKEN".to_string(), "handler-local-gateway".to_string());
+        env_map.insert("HANDLER_MCP_PROFILE".to_string(), profile_slug.to_string());
+        env_map.insert("HANDLER_MCP_ENDPOINT".to_string(), mcp_profile_url.clone());
+        env_map.insert(
+            "HANDLER_PERMISSION_CEILING".to_string(),
+            effective_ceiling.as_str().to_string(),
+        );
+        if let Some(hc) = host_ctx {
+            env_map.insert("HANDLER_HOST_KIND".to_string(), hc.host_kind.label());
+            env_map.insert(
+                "HANDLER_WORKSPACE_EXEC_PATH".to_string(),
+                hc.workspace_exec_path.clone(),
+            );
+        }
+
+        // H-07: Only allow auto-approve wildcard permission in CyberStrike/OpenCode when PermissionCeiling == Turbo.
+        let allow_turbo_bypass = effective_ceiling == handler_core::PermissionCeiling::Turbo;
         if matches!(
             lower.as_str(),
             "cyberstrike" | "cyberstrike_cli" | "cyberstrike-cli" | "opencode"
         ) {
-            // Sapper-v2 style headless CLI delegation: keep the CLI's native tools/skills while
-            // routing ALL LLM completions through Handler's local gateway & active model/main route.
+            let perm_policy = if allow_turbo_bypass {
+                serde_json::json!({ "*": "allow" })
+            } else {
+                serde_json::json!({ "read": "allow", "glob": "allow", "grep": "allow", "*": "ask" })
+            };
             let inline_cfg = serde_json::json!({
                 "provider": {
                     "handler": {
@@ -660,7 +841,7 @@ impl DesktopState {
                 },
                 "model": format!("handler/{gw_model_id}"),
                 "small_model": format!("handler/{gw_model_id}"),
-                "permission": { "*": "allow" },
+                "permission": perm_policy,
                 "lsp": false
             })
             .to_string();
@@ -694,6 +875,23 @@ impl DesktopState {
             env_preview.insert(k.clone(), v.clone());
         }
 
+        // Module 1 (3.A): Inject HostExecContext delegation contract when running on Windows side
+        // targeting a WSL/Docker/SSH execution host so all commands follow the host command wrapper or /mcp.
+        let effective_prompt_owned = if let Some(hc) = host_ctx {
+            if !clean_prompt.contains("[执行主机与工作区]") {
+                format!(
+                    "{}\n\n{}",
+                    hc.render_cluster_external_cli_contract(&mcp_profile_url),
+                    clean_prompt
+                )
+            } else {
+                clean_prompt.to_string()
+            }
+        } else {
+            clean_prompt.to_string()
+        };
+        let clean_prompt = effective_prompt_owned.as_str();
+
         let uses_stdin_prompt = matches!(
             lower.as_str(),
             "claude" | "claude_code" | "claude_desktop" | "codex" | "codex_cli" | "gemini" | "gemini_cli"
@@ -714,7 +912,16 @@ impl DesktopState {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let wsl_distro = lock_or_recover(&self.config).shell.wsl_distro.clone();
+        let wsl_distro = match host_ctx.map(|h| &h.host_kind) {
+            Some(handler_core::ExecutionHostKind::Wsl { distro }) if !distro.trim().is_empty() => {
+                distro.clone()
+            }
+            _ => lock_or_recover(&self.config).shell.wsl_distro.clone(),
+        };
+        let host_prefers_wsl = matches!(
+            host_ctx.map(|h| &h.host_kind),
+            Some(handler_core::ExecutionHostKind::Wsl { .. })
+        );
         let resolved_host_bin = resolve_cli_binary_path(&binary);
         let ws_needs_ascii_stage = workspace_path
             .filter(|p| p.is_dir())
@@ -724,9 +931,9 @@ impl DesktopState {
                 let s = p.to_string_lossy();
                 s.starts_with("\\\\wsl.localhost\\") || s.starts_with("\\\\wsl$\\")
             });
-        // If workspace is on WSL and the CLI binary is natively installed in WSL, execute natively in WSL Linux path
-        // to eliminate cross-WSL UNC I/O bottlenecks completely.
-        let cli_in_wsl = if cfg!(windows) && ws_is_wsl_unc {
+        // Module 1 (3.A): WSL Native First — when current ExecutionHost is WSL (or workspace is on WSL UNC),
+        // probe cached `which <binary>` in WSL and launch natively inside WSL if installed.
+        let cli_in_wsl = if cfg!(windows) && (host_prefers_wsl || ws_is_wsl_unc) {
             scan_binaries_in_wsl(&wsl_distro, &[binary.as_str()]).contains(&binary.to_ascii_lowercase())
         } else {
             false
@@ -765,9 +972,9 @@ impl DesktopState {
             .map(|p| p.to_string_lossy().to_string())
             .filter(|s| !(cfg!(windows) && s.starts_with("\\\\")));
 
-        let effective_timeout = timeout_secs.clamp(30, 300);
-        let explore_budget_secs = ((effective_timeout * 3) / 4).max(20);
-        let grace_period_secs = effective_timeout.saturating_sub(explore_budget_secs).max(10);
+        let effective_timeout = timeout_secs.clamp(30, 900);
+        let explore_budget_secs = ((effective_timeout * 4) / 5).max(30);
+        let grace_period_secs = effective_timeout.saturating_sub(explore_budget_secs).max(20);
         env_map.insert(
             "HANDLER_SOFT_DEADLINE_SECS".to_string(),
             explore_budget_secs.to_string(),
@@ -797,31 +1004,44 @@ impl DesktopState {
                 let settings_json = serde_json::json!({ "env": claude_env }).to_string();
                 // Use a Claude-recognized model alias so Claude Code CLI skips unrecognized_model warnings;
                 // Handler's /v1/messages gateway rewrites it to Handler's active model & main route.
-                vec![
+                let mut a = vec![
                     "-p".to_string(),
                     "--output-format".to_string(),
                     "stream-json".to_string(),
                     "--verbose".to_string(),
                     "--max-turns".to_string(),
                     "6".to_string(),
-                    "--permission-mode".to_string(),
-                    "bypassPermissions".to_string(),
                     "--model".to_string(),
                     "claude-sonnet-4-5".to_string(),
                     "--settings".to_string(),
                     settings_json,
-                ]
+                ];
+                // H-07: Never hardcode permission bypass unless explicitly under Turbo ceiling.
+                if allow_turbo_bypass {
+                    a.push("--permission-mode".to_string());
+                    a.push("acceptEdits".to_string());
+                } else {
+                    a.push("--permission-mode".to_string());
+                    a.push("default".to_string());
+                }
+                a
             }
             "codex" | "codex_cli" => {
                 // Per-process isolated Codex CLI launch: ignore global ~/.codex/config.toml and route
                 // OpenAI Responses API (/v1/responses) directly into Handler's local gateway & active model.
+                // H-07: Removed hardcoded `--dangerously-bypass-approvals-and-sandbox`; use explicit sandbox mode.
                 let mut a = vec![
                     "exec".to_string(),
                     "--json".to_string(),
                     "--ignore-user-config".to_string(),
                     "--skip-git-repo-check".to_string(),
                     "--ephemeral".to_string(),
-                    "--dangerously-bypass-approvals-and-sandbox".to_string(),
+                    "--sandbox".to_string(),
+                    if allow_turbo_bypass {
+                        "workspace-write".to_string()
+                    } else {
+                        "read-only".to_string()
+                    },
                     "-c".to_string(),
                     "model_provider=\"handler\"".to_string(),
                     "-c".to_string(),
@@ -845,21 +1065,22 @@ impl DesktopState {
                 a
             }
             "grok" | "gork" | "grok_cli" | "grok-cli" => {
+                // H-07: Never hardcode `--always-approve` or `--sandbox disabled` outside Turbo.
                 let mut a = vec![
                     "-p".to_string(),
                     single_line_prompt.clone(),
                     "--output-format".to_string(),
                     "stream-json".to_string(),
-                    "--always-approve".to_string(),
                     "--max-turns".to_string(),
                     "6".to_string(),
                     "--no-memory".to_string(),
                     "--disable-web-search".to_string(),
-                    "--sandbox".to_string(),
-                    "disabled".to_string(),
                     "-m".to_string(),
                     "handler".to_string(),
                 ];
+                if allow_turbo_bypass {
+                    a.push("--always-approve".to_string());
+                }
                 if let Some(ref dir) = local_non_unc_dir {
                     a.push("--cwd".to_string());
                     a.push(dir.clone());
@@ -925,17 +1146,20 @@ impl DesktopState {
             || cli_in_wsl
             || target_agent.as_ref().map(|a| a.installed).unwrap_or(false);
         if !installed {
+            let msg = format!(
+                "未在本机 PATH 检测到 `{binary}` 可执行文件。\n已按 Sapper-v2 协议生成启动参数与本地网关环境变量（{endpoint}）；安装 `{binary}` 后即可一键拉起协同推理。"
+            );
             return Ok(AgentDispatchResultDto {
                 agent_id: id.to_string(),
                 command_preview,
                 gateway_endpoint: endpoint.clone(),
                 env_preview,
                 exit_code: None,
-                output: format!(
-                    "未在本机 PATH 检测到 `{binary}` 可执行文件。\n已按 Sapper-v2 协议生成启动参数与本地网关环境变量（{endpoint}）；安装 `{binary}` 后即可一键拉起协同推理。"
-                ),
+                output: msg.clone(),
                 used_live_cli: false,
                 steps: Vec::new(),
+                lane_outcome: Some(handler_core::LaneOutcome::failed(None, "cli_not_installed", Some(msg), Vec::new())),
+                termination_record: None,
             });
         }
 
@@ -947,17 +1171,20 @@ impl DesktopState {
         .await
         .is_ok_and(|r| r.is_ok());
         if !gw_reachable {
+            let msg = format!(
+                "Handler 本地网关（{gw_listen}）未就绪，已跳过拉起 `{binary}`；启动本地网关后即可自动路由外部 CLI。"
+            );
             return Ok(AgentDispatchResultDto {
                 agent_id: id.to_string(),
                 command_preview,
                 gateway_endpoint: endpoint.clone(),
                 env_preview,
                 exit_code: None,
-                output: format!(
-                    "Handler 本地网关（{gw_listen}）未就绪，已跳过拉起 `{binary}`；启动本地网关后即可自动路由外部 CLI。"
-                ),
+                output: msg.clone(),
                 used_live_cli: false,
                 steps: Vec::new(),
+                lane_outcome: Some(handler_core::LaneOutcome::failed(None, "gateway_unreachable", Some(msg), Vec::new())),
+                termination_record: None,
             });
         }
 
@@ -1012,6 +1239,7 @@ impl DesktopState {
         }
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
+        handler_runner::configure_isolated_process_group(&mut cmd);
         if !is_wsl_agent {
             if let Some(ref ws_dir) = effective_local_dir {
                 // Use short pure-ASCII staged directory when workspace had UNC or non-ASCII paths.
@@ -1020,33 +1248,32 @@ impl DesktopState {
                     cmd.current_dir(ws_dir);
                 }
             }
-            // Sapper-v2 env_isolated hygiene: scrub inherited ANTHROPIC_/OPENAI_/CLAUDE_ leaks
-            for (k, _) in std::env::vars() {
-                let upper = k.to_ascii_uppercase();
-                if handler_gateway::STRIPPED_ENV_PREFIXES
-                    .iter()
-                    .any(|prefix| upper.starts_with(prefix))
-                {
-                    cmd.env_remove(&k);
-                }
-            }
-            for (k, v) in &env_map {
-                cmd.env(k, v);
-            }
+            // H-07 strict environment variable allowlist: `env_clear()` + allowlisted OS vars + explicit gateway vars only.
+            let inherited: BTreeMap<String, String> = std::env::vars().collect();
+            let explicit_env: BTreeMap<String, String> = env_map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let sanitized_env = handler_core::build_allowlisted_env(&inherited, &explicit_env);
+            cmd.env_clear();
+            cmd.envs(sanitized_env);
         }
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
+                let msg = format!("调用 `{binary}` 失败: {err}");
                 return Ok(AgentDispatchResultDto {
                     agent_id: id.to_string(),
                     command_preview,
                     gateway_endpoint: endpoint,
                     env_preview,
                     exit_code: None,
-                    output: format!("调用 `{binary}` 失败: {err}"),
+                    output: msg.clone(),
                     used_live_cli: true,
                     steps: Vec::new(),
+                    lane_outcome: Some(handler_core::LaneOutcome::failed(None, msg, None, Vec::new())),
+                    termination_record: None,
                 });
             }
         };
@@ -1179,33 +1406,52 @@ impl DesktopState {
                     format!("{stdout}\n{stderr}")
                 };
                 let parsed = clean_cli_output(&handler_swarm::parse_sapper_envelope(&combined));
+                let exit_code = status.code();
+                let outcome = if exit_code == Some(0) {
+                    handler_core::LaneOutcome::succeeded(exit_code, Vec::new())
+                } else {
+                    handler_core::LaneOutcome::failed(
+                        exit_code,
+                        format!("external cli `{binary}` exited with code {:?}", exit_code),
+                        if parsed.trim().is_empty() { None } else { Some(parsed.clone()) },
+                        Vec::new(),
+                    )
+                };
                 Ok(AgentDispatchResultDto {
                     agent_id: id.to_string(),
                     command_preview,
                     gateway_endpoint: endpoint,
                     env_preview,
-                    exit_code: status.code(),
+                    exit_code,
                     output: parsed,
                     used_live_cli: true,
                     steps: collected_steps,
+                    lane_outcome: Some(outcome),
+                    termination_record: Some(handler_core::ProcessTerminationRecord::confirmed_stopped(
+                        exit_code,
+                        "process_exited",
+                    )),
                 })
             }
             Ok(Err(err)) => {
-                handler_gateway::kill_process_tree(&mut child).await;
+                let term = handler_gateway::kill_process_tree(&mut child).await;
                 let collected_steps = live_steps.lock().await.clone();
+                let msg = format!("调用 `{binary}` 失败: {err}");
                 Ok(AgentDispatchResultDto {
                     agent_id: id.to_string(),
                     command_preview,
                     gateway_endpoint: endpoint,
                     env_preview,
                     exit_code: None,
-                    output: format!("调用 `{binary}` 失败: {err}"),
+                    output: msg.clone(),
                     used_live_cli: true,
                     steps: collected_steps,
+                    lane_outcome: Some(handler_core::LaneOutcome::failed(None, msg, None, Vec::new())),
+                    termination_record: Some(term),
                 })
             }
             Err(_) => {
-                handler_gateway::kill_process_tree(&mut child).await;
+                let term = handler_gateway::kill_process_tree(&mut child).await;
                 if let Some(h) = stdout_reader {
                     let _ = tokio::time::timeout(Duration::from_secs(1), h).await;
                 }
@@ -1217,15 +1463,24 @@ impl DesktopState {
                 let collected_steps = live_steps.lock().await.clone();
                 let partial_raw = if stdout.trim().is_empty() { stderr } else { stdout };
                 let partial = clean_cli_output(&handler_swarm::parse_sapper_envelope(&partial_raw));
-                let output = if partial.chars().count() >= 40 {
+                let reason = format!(
+                    "external cli `{binary}` timed out after {explore_budget_secs}s explore + {grace_period_secs}s grace"
+                );
+                let output = if !partial.trim().is_empty() {
                     format!(
-                        "[已达 {explore_budget_secs}s+{grace_period_secs}s 软截止上限，保留部分已产出结论]\n{partial}"
+                        "[已超时：{explore_budget_secs}s 探索 + {grace_period_secs}s 宽限，已保留部分输出，exit_code=未知，不计入成功]\n{partial}"
                     )
                 } else {
                     format!(
-                        "调用 `{binary}` 超时（{explore_budget_secs}s 探索 + {grace_period_secs}s 收尾宽限），可在终端通过统一网关命令单独运行。"
+                        "调用 `{binary}` 超时（{explore_budget_secs}s 探索 + {grace_period_secs}s 收尾宽限，exit_code=未知）。"
                     )
                 };
+                // H-04: TimedOut ALWAYS has exit_code = None and preserves partial_output; NEVER counted as Succeeded!
+                let outcome = handler_core::LaneOutcome::timed_out(
+                    reason,
+                    if partial.trim().is_empty() { None } else { Some(partial) },
+                    Vec::new(),
+                );
                 Ok(AgentDispatchResultDto {
                     agent_id: id.to_string(),
                     command_preview,
@@ -1235,6 +1490,8 @@ impl DesktopState {
                     output,
                     used_live_cli: true,
                     steps: collected_steps,
+                    lane_outcome: Some(outcome),
+                    termination_record: Some(term),
                 })
             }
         };

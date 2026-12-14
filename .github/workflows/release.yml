@@ -22,8 +22,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run Workspace Tests (Host Crates)
-        run: cargo test -p handler-core -p handler-store -p handler-llm -p handler-judge -p handler-brain -p handler-gateway -p handler-mcp -p handler-collab
+      - name: Run Workspace Tests (Host Crates + handler-bench)
+        run: cargo test -p handler-core -p handler-store -p handler-llm -p handler-judge -p handler-brain -p handler-gateway -p handler-mcp -p handler-collab -p handler-bench
 
       - name: Run Desktop Backend Tests
         run: cargo test --manifest-path apps/handler-desktop/src-tauri/Cargo.toml -- --test-threads=1

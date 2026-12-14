@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use handler_core::{AgentGroupConfig, GlobalConfig, ProviderConfig, RoutingStrategy};
+use handler_core::{
+    is_builtin_route_group, AgentGroupConfig, GlobalConfig, ProviderConfig, RouteMemberRole,
+    RoutingStrategy,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GatewayError, GatewayResult};
@@ -32,6 +35,8 @@ pub struct MemberRuntimeState {
     pub total_errors: u64,
     pub rate_limited_count: u64,
     pub enabled: bool,
+    pub role: RouteMemberRole,
+    pub weight: u32,
 }
 
 impl MemberRuntimeState {
@@ -93,6 +98,8 @@ impl MemberRuntimeState {
             rate_limited_count: self.rate_limited_count,
             cooling_down: cooldown_remaining_secs > 0,
             cooldown_remaining_secs,
+            role: self.role,
+            weight: self.weight,
         }
     }
 }
@@ -116,23 +123,38 @@ pub struct MemberTelemetry {
     pub rate_limited_count: u64,
     pub cooling_down: bool,
     pub cooldown_remaining_secs: u64,
+    #[serde(default)]
+    pub role: RouteMemberRole,
+    #[serde(default = "default_telemetry_weight")]
+    pub weight: u32,
+}
+
+fn default_telemetry_weight() -> u32 {
+    100
 }
 
 /// Serializable routing group snapshot exposed by `GET /v1/groups`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupTelemetry {
     pub name: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub is_builtin: bool,
     pub strategy: String,
     pub members: Vec<MemberTelemetry>,
 }
 
 #[derive(Debug, Clone)]
 struct GroupState {
+    display_name: Option<String>,
+    is_builtin: bool,
     strategy: RoutingStrategy,
     members: Vec<MemberRuntimeState>,
 }
 
-/// Magpie-style concurrent routing pool supporting quota, speed, drain-then-switch, and specialty routing.
+/// Magpie-style concurrent routing pool supporting Delegent tiered commander/soldier,
+/// quota, speed, drain-then-switch, and specialty routing.
 pub struct GatewayRouter {
     groups: DashMap<String, GroupState>,
 }
@@ -145,6 +167,8 @@ impl GatewayRouter {
             groups.insert(
                 group_name.clone(),
                 GroupState {
+                    display_name: group_cfg.display_name.clone(),
+                    is_builtin: group_cfg.is_builtin || is_builtin_route_group(group_name),
                     strategy: group_cfg.parsed_strategy(),
                     members,
                 },
@@ -215,7 +239,9 @@ impl GatewayRouter {
                 total_requests: 0,
                 total_errors: 0,
                 rate_limited_count: 0,
-                enabled: true,
+                enabled: m.enabled,
+                role: m.role,
+                weight: m.weight.max(1),
             });
         }
         members
@@ -231,6 +257,8 @@ impl GatewayRouter {
         self.groups.insert(
             name.to_string(),
             GroupState {
+                display_name: group_cfg.display_name.clone(),
+                is_builtin: group_cfg.is_builtin || is_builtin_route_group(name),
                 strategy: group_cfg.parsed_strategy(),
                 members,
             },
@@ -259,6 +287,19 @@ impl GatewayRouter {
         if self.groups.contains_key(stripped) {
             return Some(stripped.to_string());
         }
+        // v0.6.5 migration alias resolution for saved conversations / legacy group references
+        let legacy_target = match stripped {
+            "offline_solo" => Some("local"),
+            "deep_audit" | "web_assault" => Some("legion"),
+            "ultra-judge" => Some("judge"),
+            s if s.starts_with("profile_") => Some("local"),
+            _ => None,
+        };
+        if let Some(mapped) = legacy_target {
+            if self.groups.contains_key(mapped) {
+                return Some(mapped.to_string());
+            }
+        }
         for entry in self.groups.iter() {
             if entry
                 .value()
@@ -272,9 +313,9 @@ impl GatewayRouter {
         None
     }
 
-    /// Returns the preferred primary routing group (`main` -> `default` -> first configured group).
+    /// Returns the preferred primary routing group (`legion` -> `main` -> `default` -> `primary` -> `auto` -> `local` -> first configured group).
     pub fn first_group_name(&self) -> Option<String> {
-        for preferred in ["main", "default", "primary", "auto"] {
+        for preferred in ["legion", "main", "default", "primary", "auto", "local"] {
             if self.groups.contains_key(preferred) {
                 return Some(preferred.to_string());
             }
@@ -282,6 +323,23 @@ impl GatewayRouter {
         let mut names: Vec<String> = self.groups.iter().map(|e| e.key().clone()).collect();
         names.sort();
         names.into_iter().next()
+    }
+
+    /// Selects ordered eligible HTTP LLM candidates specifically targeting a Delegent slot role
+    /// (`Commander`, `Soldier`, or `General`). Falls back gracefully to other enabled members
+    /// in the same group if the requested slot has no healthy member.
+    pub fn select_candidates_for_role(
+        &self,
+        group_name: &str,
+        role: RouteMemberRole,
+        block_egress: bool,
+    ) -> GatewayResult<Vec<MemberRuntimeState>> {
+        let specialty = match role {
+            RouteMemberRole::Commander => Some("commander"),
+            RouteMemberRole::Soldier => Some("soldier"),
+            RouteMemberRole::General => None,
+        };
+        self.select_candidates(group_name, specialty, block_egress)
     }
 
     /// Selects ordered eligible HTTP LLM candidates for a group according to its routing strategy.
@@ -323,6 +381,38 @@ impl GatewayRouter {
         }
 
         match group.strategy {
+            RoutingStrategy::DelegentTiered => {
+                // Delegent tiered routing (`design-v0-6-5.md` §4.1):
+                // Commander handles primary planning/reasoning/chain synthesis;
+                // Soldier handles recon/scan/worker/triage/log-filtering sub-tasks.
+                let want_role = match specialty.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                    Some(s)
+                        if s.starts_with("soldier")
+                            || s.starts_with("worker")
+                            || s.starts_with("recon")
+                            || s.starts_with("scan")
+                            || s.starts_with("triage")
+                            || s.starts_with("fast") =>
+                    {
+                        RouteMemberRole::Soldier
+                    }
+                    Some("general") => RouteMemberRole::General,
+                    _ => RouteMemberRole::Commander,
+                };
+                eligible.sort_by(|a, b| {
+                    let a_rank = delegent_role_rank(a.role, want_role);
+                    let b_rank = delegent_role_rank(b.role, want_role);
+                    a_rank
+                        .cmp(&b_rank)
+                        .then_with(|| b.weight.cmp(&a.weight))
+                        .then_with(|| {
+                            a.p95_latency_ms()
+                                .unwrap_or(0)
+                                .cmp(&b.p95_latency_ms().unwrap_or(0))
+                        })
+                        .then_with(|| a.order_idx.cmp(&b.order_idx))
+                });
+            }
             RoutingStrategy::QuotaFirst => {
                 eligible.sort_by(|a, b| {
                     b.remaining_quota()
@@ -430,6 +520,8 @@ impl GatewayRouter {
                 members.sort_by_key(|m| m.id.clone());
                 GroupTelemetry {
                     name: entry.key().clone(),
+                    display_name: entry.value().display_name.clone(),
+                    is_builtin: entry.value().is_builtin,
                     strategy: entry.value().strategy.as_str().to_string(),
                     members,
                 }
@@ -437,5 +529,15 @@ impl GatewayRouter {
             .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name));
         list
+    }
+}
+
+fn delegent_role_rank(member_role: RouteMemberRole, desired: RouteMemberRole) -> u8 {
+    if member_role == desired {
+        0
+    } else if member_role == RouteMemberRole::General {
+        1
+    } else {
+        2
     }
 }

@@ -30,8 +30,8 @@ use handler_mcp::{McpHub, McpServerState};
 use handler_runner::select_backend;
 use handler_store::{export_json, export_mermaid, write_exports, GraphStore};
 use handler_swarm::{
-    build_adapters_from_config, MasterWorkerConfig, SwarmScheduler, SwarmSchedulerConfig,
-    SwarmTask, WatchdogConfig,
+    build_adapters_from_config, CliEventSink, MasterWorkerConfig, SwarmScheduler,
+    SwarmSchedulerConfig, SwarmTask, UnifiedSwarmOrchestrator, WatchdogConfig,
 };
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
@@ -1431,7 +1431,16 @@ async fn cmd_run(
             "Concrete verifiable security evidence",
         )
         .with_timeout_secs(cfg.runtime.default_timeout_secs);
-        let scheduler = SwarmScheduler::new(
+        let cli_sink = Arc::new(CliEventSink::new(true));
+    let _unified_orch = UnifiedSwarmOrchestrator::new(
+        run_record.id.clone(),
+        handler_core::AgentMode::Cluster,
+        handler_core::PermissionCeiling::from_jev_guard_mode(cfg.judge.default_jev_guard_mode),
+        cli_sink,
+        Some(Arc::clone(&store)),
+    );
+
+    let scheduler = SwarmScheduler::new(
             adapters,
             judge,
             SwarmSchedulerConfig {
@@ -2014,6 +2023,15 @@ async fn cmd_swarm(
         .with_timeout_secs(timeout_secs);
         tasks.push(task);
     }
+
+    let cli_sink = Arc::new(CliEventSink::new(true));
+    let _unified_orch = UnifiedSwarmOrchestrator::new(
+        run_record.id.clone(),
+        handler_core::AgentMode::Cluster,
+        handler_core::PermissionCeiling::from_jev_guard_mode(cfg.judge.default_jev_guard_mode),
+        cli_sink,
+        Some(Arc::clone(&store)),
+    );
 
     let scheduler = SwarmScheduler::new(
         adapters,

@@ -126,7 +126,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             Handler
           </span>
           <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-[var(--bg-card)] text-[var(--text-secondary)]">
-            v0.6.3
+            v0.6.5
           </span>
         </div>
 

@@ -46,6 +46,62 @@ export type CapabilityKind =
   | "rce";
 
 export type VerdictStatus = "confirmed" | "needs_verify" | "rejected";
+export type VerificationState =
+  | "reported"
+  | "artifact_readable"
+  | "jev_verified"
+  | "needs_reverify";
+export type RouteMemberRole = "commander" | "soldier" | "general";
+export type ExecutionStatus =
+  | "succeeded"
+  | "failed"
+  | "timed_out"
+  | "cancelled"
+  | "unknown";
+export type CapabilityProbeState = "verified" | "auth_required" | "unsupported" | "unknown";
+
+export interface LaneOutcome {
+  status: ExecutionStatus;
+  exit_code?: number | null;
+  termination_reason?: string | null;
+  partial_output?: string | null;
+  artifact_paths: string[];
+}
+
+export interface ProcessTerminationRecord {
+  state: "running" | "stopping" | "stopped" | "unknown";
+  exit_code?: number | null;
+  ended_at?: string | null;
+  last_confirmed_at?: string | null;
+  termination_reason?: string | null;
+}
+
+export interface ExternalAgentCapabilityMatrix {
+  installed: boolean;
+  cli_version?: string | null;
+  routed: boolean;
+  authenticated: CapabilityProbeState;
+  verified: CapabilityProbeState;
+  session_profile: string;
+  supports_session_resume: boolean;
+  supports_approval_passthrough: boolean;
+  supports_tool_calls: boolean;
+  verified_for_version?: string | null;
+}
+
+export interface RestoreConfigItem {
+  agent_id: string;
+  target_path: string;
+  backup_path?: string | null;
+  status: "restored" | "conflict" | "failed" | string;
+  detail: string;
+}
+
+export interface McpRestoreReport {
+  restored: RestoreConfigItem[];
+  conflicts: RestoreConfigItem[];
+  failed: RestoreConfigItem[];
+}
 
 export interface RunRecord {
   id: string;
@@ -81,6 +137,10 @@ export interface GraphNode {
   metadata_json?: string | null;
   parent_node_ids?: string[];
   capability_id?: string | null;
+  evidence_sha256?: string | null;
+  jev_verdict_id?: string | null;
+  verified_at?: string | null;
+  verification_state?: VerificationState | null;
   created_at: string;
 }
 
@@ -93,6 +153,10 @@ export interface SessionCapabilityRecord {
   source_step_id?: string | null;
   evidence_path: string;
   verified_by_jev: boolean;
+  evidence_sha256?: string | null;
+  jev_verdict_id?: string | null;
+  verified_at?: string | null;
+  verification_state?: VerificationState | null;
   created_at: number;
 }
 
@@ -108,6 +172,8 @@ export interface ExecutionStepRecord {
   evidence_path?: string | null;
   node_id?: string | null;
   elapsed_ms?: number | null;
+  exit_code?: number | null;
+  termination_reason?: string | null;
   created_at: string;
 }
 
@@ -351,6 +417,8 @@ export interface AgentDispatchResultDto {
   exit_code?: number | null;
   output: string;
   used_live_cli: boolean;
+  lane_outcome?: LaneOutcome | null;
+  termination_record?: ProcessTerminationRecord | null;
 }
 
 export interface HostEnvironmentDto {
@@ -417,10 +485,14 @@ export interface MemberTelemetry {
   rate_limited_count: number;
   cooling_down: boolean;
   cooldown_remaining_secs: number;
+  role?: RouteMemberRole;
+  weight?: number;
 }
 
 export interface GroupTelemetry {
   name: string;
+  display_name?: string | null;
+  is_builtin?: boolean;
   strategy: string;
   members: MemberTelemetry[];
 }
@@ -486,6 +558,7 @@ export interface ExternalAgentStatusDto {
   magpie_detected?: boolean;
   config_path?: string | null;
   install_command?: string | null;
+  capability_matrix?: ExternalAgentCapabilityMatrix | null;
 }
 
 export interface ConfigureAgentGatewayRequest {
@@ -1321,6 +1394,9 @@ export interface RoutingGroupMemberInput {
   exec_env?: string | null;
   specialties: string[];
   quota_limit?: number | null;
+  role?: RouteMemberRole | string | null;
+  weight?: number | null;
+  enabled?: boolean | null;
 }
 
 export interface UpsertRoutingGroupRequest {
@@ -1734,12 +1810,14 @@ export interface BackgroundTaskDto {
   title: string;
   kind: "shell" | "subagent" | "mcp" | "docker" | string;
   command: string;
-  status: "running" | "completed" | "stopped" | "failed" | string;
+  status: "running" | "stopping" | "completed" | "stopped" | "failed" | "unknown" | string;
   output_preview: string;
   log_path?: string | null;
   exit_code?: number | null;
   started_at: number;
   finished_at?: number | null;
+  last_confirmed_at?: number | null;
+  termination_reason?: string | null;
   elapsed_ms: number;
 }
 
@@ -1817,7 +1895,25 @@ export interface McpLibraryItemDto {
   last_tool_count: number;
   tools: string[];
   summary_hint: string;
+  notes?: string;
+  startup_timeout_secs?: number;
+  docker_image?: string | null;
+  runtime_mode?: "native" | "docker" | string;
   docker_env?: DockerEnvProbeDto | null;
+}
+
+export interface McpLibraryUpdateRequest {
+  id: string;
+  name: string;
+  notes?: string;
+  transport: string;
+  command_or_url: string;
+  args: string[];
+  env: Record<string, string>;
+  startup_timeout_secs?: number | null;
+  host_app_path?: string | null;
+  docker_image?: string | null;
+  runtime_mode?: string | null;
 }
 
 export interface McpDiscoverItemDto {
@@ -1833,6 +1929,7 @@ export interface McpDiscoverItemDto {
   args: string[];
   download_url: string;
   host_hint: string;
+  docker_image?: string | null;
   installed: boolean;
 }
 
@@ -1887,6 +1984,7 @@ export interface McpBusStateDto {
   discover: McpDiscoverItemDto[];
   call_stats_7d: McpCallStatsRecord[];
   recent_logs: McpCallLogRecord[];
+  last_restore_report?: McpRestoreReport | null;
 }
 
 export interface McpLibraryProbeResultDto {
