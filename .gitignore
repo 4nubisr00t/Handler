@@ -11,6 +11,7 @@ hosts.json
 **/*.db-shm
 artifacts/
 dist-bundle/
+temp/
 skills/cyberstrike/
 **/__pycache__/
 *.pyc

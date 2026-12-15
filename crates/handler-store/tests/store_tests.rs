@@ -997,3 +997,37 @@ fn v064_skill_registry_state_mcp_v2_and_call_logs_roundtrip() {
     assert_eq!(stats[0].last_error.as_deref(), Some("timeout"));
     assert_eq!(store.list_mcp_call_logs(0, 10).unwrap().len(), 2);
 }
+
+#[test]
+fn update_node_content_persists_title_summary_metadata_and_parents() {
+    let store = GraphStore::open_in_memory().expect("open in-memory store");
+    let run = RunRecord::new("target.bin", "Analyze binary", RunMode::OfflineSolo, "default")
+        .with_id("run_canvas_update");
+    store.create_run(&run).expect("create run");
+
+    let n = GraphNode::new(&run.id, NodeType::Surface, "sub_4015A0", "Initial placeholder")
+        .with_id("node_fn_1");
+    store.insert_node(&n).expect("insert node");
+
+    let meta = r#"{"canvas_meta":{"kind":"entity","original_name":"sub_4015A0","semantic_name":"rc4_crypt","address":"0x4015a0"}}"#;
+    let parents = vec!["root_1".to_string()];
+    let updated = store
+        .update_node_content(
+            "node_fn_1",
+            Some("rc4_crypt (sub_4015A0)"),
+            Some("Modified RC4 stream cipher"),
+            Some(meta),
+            Some(&parents),
+        )
+        .expect("update_node_content");
+
+    assert_eq!(updated.title, "rc4_crypt (sub_4015A0)");
+    assert_eq!(updated.summary, "Modified RC4 stream cipher");
+    assert_eq!(updated.metadata_json.as_deref(), Some(meta));
+    assert_eq!(updated.parent_node_ids, parents);
+
+    let reloaded = store.get_node("node_fn_1").expect("reload node");
+    assert_eq!(reloaded.title, "rc4_crypt (sub_4015A0)");
+    assert_eq!(reloaded.metadata_json.as_deref(), Some(meta));
+    assert_eq!(reloaded.parent_node_ids, vec!["root_1".to_string()]);
+}

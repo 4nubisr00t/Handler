@@ -208,6 +208,118 @@ fn lookup_tool_recipe(tool_id: &str) -> ToolRecipe {
             linux_only: true,
             docker_slot: "forensics",
         },
+        "upx" => ToolRecipe {
+            id: "upx",
+            apt_pkg: Some("upx-ucl"),
+            wsl_fallback_cmd: None,
+            winget_id: Some("UPX.UPX"),
+            linux_only: false,
+            docker_slot: "pwn",
+        },
+        "wasm2wat" | "wabt" => ToolRecipe {
+            id: "wasm2wat",
+            apt_pkg: Some("wabt"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: false,
+            docker_slot: "pwn",
+        },
+        "apktool" => ToolRecipe {
+            id: "apktool",
+            apt_pkg: Some("apktool"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: false,
+            docker_slot: "forensics",
+        },
+        "jadx" => ToolRecipe {
+            id: "jadx",
+            apt_pkg: Some("jadx"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: false,
+            docker_slot: "forensics",
+        },
+        "patchelf" => ToolRecipe {
+            id: "patchelf",
+            apt_pkg: Some("patchelf"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
+        "qemu-x86_64" | "qemu_user" => ToolRecipe {
+            id: "qemu-x86_64",
+            apt_pkg: Some("qemu-user"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
+        "gdb-multiarch" => ToolRecipe {
+            id: "gdb-multiarch",
+            apt_pkg: Some("gdb-multiarch"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
+        "frida" => ToolRecipe {
+            id: "frida",
+            apt_pkg: None,
+            wsl_fallback_cmd: Some("python3 -m pip install --break-system-packages frida-tools"),
+            winget_id: None,
+            linux_only: false,
+            docker_slot: "python",
+        },
+        "pycdc" => ToolRecipe {
+            id: "pycdc",
+            apt_pkg: None,
+            wsl_fallback_cmd: Some("apt-get update -qq && apt-get install -y --no-install-recommends cmake g++ git && rm -rf /tmp/pycdc-build && git clone --depth 1 https://github.com/zrax/pycdc.git /tmp/pycdc-build && cmake -S /tmp/pycdc-build -B /tmp/pycdc-build/build && cmake --build /tmp/pycdc-build/build -j$(nproc) && install -m 755 /tmp/pycdc-build/build/pycdc /tmp/pycdc-build/build/pycdas /usr/local/bin/ && rm -rf /tmp/pycdc-build"),
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
+        "seccomp-tools" => ToolRecipe {
+            id: "seccomp-tools",
+            apt_pkg: None,
+            wsl_fallback_cmd: Some("gem install seccomp-tools"),
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
+        "ropper" => ToolRecipe {
+            id: "ropper",
+            apt_pkg: Some("ropper"),
+            wsl_fallback_cmd: Some("python3 -m pip install --break-system-packages ropper"),
+            winget_id: None,
+            linux_only: false,
+            docker_slot: "pwn",
+        },
+        "pwninit" => ToolRecipe {
+            id: "pwninit",
+            apt_pkg: None,
+            wsl_fallback_cmd: Some("apt-get update -qq && apt-get install -y --no-install-recommends elfutils curl && curl -fSL --http1.1 https://github.com/io12/pwninit/releases/download/3.3.3/pwninit -o /usr/local/bin/pwninit && chmod 755 /usr/local/bin/pwninit"),
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
+        "musl-gcc" => ToolRecipe {
+            id: "musl-gcc",
+            apt_pkg: Some("musl-tools"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
+        "qemu-system-x86_64" => ToolRecipe {
+            id: "qemu-system-x86_64",
+            apt_pkg: Some("qemu-system-x86"),
+            wsl_fallback_cmd: None,
+            winget_id: None,
+            linux_only: true,
+            docker_slot: "pwn",
+        },
         "impacket" => ToolRecipe {
             id: "impacket",
             apt_pkg: Some("python3-impacket"),
@@ -305,10 +417,10 @@ fn probe_wsl_pack_extras_cached(distro: &str, force_refresh: bool) -> HashSet<St
 
     let check_script = [
         "export PATH=\"$PATH:/usr/local/bin:/usr/sbin:/sbin:$HOME/go/bin:$HOME/.local/bin:/root/go/bin\"",
-        "for b in nmap masscan ffuf feroxbuster nuclei httpx httpx-toolkit katana sqlmap gdb checksec r2 radare2 binwalk tshark fcrackzip qpdf smbclient chisel hydra john impacket-secretsdump nxc netexec zsteg one_gadget pwn; do",
+        "for b in nmap masscan ffuf feroxbuster nuclei httpx httpx-toolkit katana sqlmap gdb gdb-multiarch checksec patchelf r2 radare2 binwalk upx wasm2wat wasm-decompile apktool jadx pycdc frida qemu-x86_64 qemu-aarch64 seccomp-tools pwninit ropper ROPgadget musl-gcc qemu-system-x86_64 pwndbg-mcp tshark fcrackzip qpdf smbclient chisel hydra john impacket-secretsdump nxc netexec zsteg one_gadget pwn; do",
         "  if command -v \"$b\" >/dev/null 2>&1; then echo \"BIN:$b\"; fi",
         "done",
-        "python3 -c 'import importlib.util; mods=[(\"pwntools\",\"pwn\"),(\"pycryptodome\",\"Crypto\"),(\"gmpy2\",\"gmpy2\"),(\"sympy\",\"sympy\"),(\"scapy\",\"scapy\"),(\"flask_unsign\",\"flask_unsign\"),(\"requests\",\"requests\"),(\"bs4\",\"bs4\"),(\"impacket\",\"impacket\")]; found=[n for n,m in mods if importlib.util.find_spec(m) is not None]; [print(\"PY:\"+n) for n in found]; print(\"PY:py_sec_libs\") if len([x for x in found if x != \"impacket\"]) >= 6 else None' 2>/dev/null || true",
+        "python3 -c 'import importlib.util; mods=[(\"pwntools\",\"pwn\"),(\"pycryptodome\",\"Crypto\"),(\"gmpy2\",\"gmpy2\"),(\"sympy\",\"sympy\"),(\"scapy\",\"scapy\"),(\"flask_unsign\",\"flask_unsign\"),(\"requests\",\"requests\"),(\"bs4\",\"bs4\"),(\"impacket\",\"impacket\"),(\"z3\",\"z3\"),(\"unicorn\",\"unicorn\"),(\"capstone\",\"capstone\"),(\"frida\",\"frida\"),(\"lief\",\"lief\"),(\"pefile\",\"pefile\")]; found=[n for n,m in mods if importlib.util.find_spec(m) is not None]; [print(\"PY:\"+n) for n in found]; print(\"PY:py_sec_libs\") if len([x for x in found if x in {\"pwntools\",\"pycryptodome\",\"gmpy2\",\"sympy\",\"scapy\",\"flask_unsign\",\"requests\",\"bs4\"}]) >= 6 else None; print(\"PY:re_py_libs\") if len([x for x in found if x in {\"pwntools\",\"z3\",\"unicorn\",\"capstone\",\"pycryptodome\",\"pefile\",\"lief\"}]) >= 5 else None' 2>/dev/null || true",
         "",
     ]
     .join("\n");
@@ -403,9 +515,29 @@ impl DesktopState {
         let mk_item = |id: &str, label: &str, bin: &str, method: &str, target: &str| {
             let is_inst = match id {
                 "py_sec_libs" => installed_bins.contains("py_sec_libs"),
+                "re_py_libs" => installed_bins.contains("re_py_libs"),
                 "pwntools" => installed_bins.contains("pwntools") || installed_bins.contains("pwn"),
                 "pycryptodome" => installed_bins.contains("pycryptodome"),
                 "gmpy2" => installed_bins.contains("gmpy2"),
+                "wabt" => {
+                    installed_bins.contains("wasm2wat")
+                        || installed_bins.contains("wasm-decompile")
+                }
+                "qemu_user" => {
+                    installed_bins.contains("qemu-x86_64")
+                        || installed_bins.contains("qemu-aarch64")
+                }
+                "apktool" => installed_bins.contains("apktool"),
+                "pwn_extras" => {
+                    installed_bins.contains("seccomp-tools")
+                        && installed_bins.contains("pwninit")
+                        && installed_bins.contains("ropper")
+                        && (installed_bins.contains("ropgadget") || installed_bins.contains("ROPgadget"))
+                }
+                "kernel_pwn" => {
+                    installed_bins.contains("musl-gcc")
+                        && installed_bins.contains("qemu-system-x86_64")
+                }
                 "ruby_tools" => installed_bins.contains("zsteg") && installed_bins.contains("one_gadget"),
                 "web_bundle" => {
                     installed_bins.contains("ffuf")
@@ -463,16 +595,23 @@ impl DesktopState {
                 "kali_re",
                 "逆向与二进制套装",
                 "Pwn / RE",
-                "覆盖 ELF/固件逆向、保护检查、动态调试与 ROP/Pwn 利用工具链。",
-                "Pwn、ELF/固件逆向",
+                "覆盖 ELF/PE/Android/Wasm/Python 逆向、脱壳解包、跨架构仿真、Frida 插桩与 Pwn 利用工具链。",
+                "CTF RE、Android/Wasm/固件逆向与 Pwn",
                 Some("kali-tools-reverse-engineering"),
                 "pwn",
                 vec![
-                    mk_item("gdb", "GDB (动态调试器)", "gdb", "apt", "gdb"),
-                    mk_item("checksec", "checksec (ELF 保护核查)", "checksec", "apt", "checksec"),
+                    mk_item("gdb", "GDB + gdb-multiarch (动态与跨架构调试)", "gdb", "apt", "gdb gdb-multiarch"),
+                    mk_item("checksec", "checksec + patchelf (ELF 保护与对齐)", "checksec", "apt", "checksec patchelf"),
                     mk_item("radare2", "radare2 (静态反汇编)", "r2", "apt", "radare2"),
-                    mk_item("binwalk", "Binwalk (固件解包)", "binwalk", "apt", "binwalk"),
-                    mk_item("pwntools", "pwntools (Python 利用库)", "pwn", "pip", "pwntools"),
+                    mk_item("binwalk", "Binwalk (固件与嵌套载荷解包)", "binwalk", "apt", "binwalk"),
+                    mk_item("upx", "UPX (壳识别与快速脱壳)", "upx", "apt", "upx-ucl"),
+                    mk_item("wabt", "WABT (wasm2wat / wasm-decompile)", "wasm2wat", "apt", "wabt"),
+                    mk_item("apktool", "Apktool + JADX (Android 静态解包与反编译)", "apktool", "apt", "apktool jadx"),
+                    mk_item("qemu_user", "QEMU User (跨架构仿真与 GDB Stub)", "qemu-x86_64", "apt", "qemu-user"),
+                    mk_item("re_py_libs", "RE 核心 Python 库 (z3/unicorn/capstone/lief/pefile/pwntools)", "python3", "pip", "pwntools z3-solver unicorn capstone pefile pycryptodome lief"),
+                    mk_item("frida", "Frida CLI (动态插桩与运行时 Dump)", "frida", "pip", "frida-tools"),
+                    mk_item("pwn_extras", "Pwn 进阶套件 (seccomp-tools/pwninit/ropper/ROPgadget)", "seccomp-tools", "apt", "elfutils"),
+                    mk_item("kernel_pwn", "Kernel Pwn (musl-gcc + qemu-system-x86_64)", "musl-gcc", "apt", "musl-tools qemu-system-x86"),
                     mk_item("one_gadget", "one_gadget (Glibc 跳转查找)", "one_gadget", "gem", "one_gadget"),
                 ],
             ),

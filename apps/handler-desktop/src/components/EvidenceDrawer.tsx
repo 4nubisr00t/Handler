@@ -1,12 +1,19 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Code2,
+  Copy,
+  Database,
   Download,
   FileText,
+  FolderClosed,
+  FolderOpen,
   Lock,
+  MessageSquarePlus,
   RefreshCw,
   Scale,
   Terminal,
@@ -20,30 +27,77 @@ import type {
   NodeClaimLock,
   NodeExecutionTraceEntry,
 } from "../types/handler";
+import { parseCanvasMeta } from "../utils/elkLayout";
 
 interface EvidenceDrawerProps {
   node: GraphNode | null;
+  allNodes?: GraphNode[];
   attachedTraces?: NodeExecutionTraceEntry[];
   claimLock?: NodeClaimLock | null;
   teamActive?: boolean;
+  groupExpandState?: Record<string, boolean>;
+  onToggleGroup?: (groupId: string) => void;
+  onSelectNode?: (node: GraphNode) => void;
   onClose: () => void;
   onBranchClick: (node: GraphNode) => void;
   onReviseClick: (node: GraphNode) => void;
+  onSendHint?: (node: GraphNode, hintText: string, markStale: boolean) => void | Promise<void>;
 }
+
+type CodeTabKey = "cleaned" | "raw" | "asm";
 
 export const EvidenceDrawer: React.FC<EvidenceDrawerProps> = ({
   node,
+  allNodes = [],
   attachedTraces = [],
   claimLock,
   teamActive = false,
+  groupExpandState,
+  onToggleGroup,
+  onSelectNode,
   onClose,
   onBranchClick,
   onReviseClick,
+  onSendHint,
 }) => {
   const [preview, setPreview] = useState<EvidencePreviewDto | null>(null);
   const [remoteContent, setRemoteContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [expandedTraceIdx, setExpandedTraceIdx] = useState<number | null>(null);
+  const [codeTab, setCodeTab] = useState<CodeTabKey>("cleaned");
+  const [hintDraft, setHintDraft] = useState("");
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const canvasMeta = useMemo(
+    () => (node ? parseCanvasMeta(node) : null),
+    [node],
+  );
+
+  const codeTabs = useMemo(() => {
+    const list: Array<{ key: CodeTabKey; label: string; code: string }> = [];
+    if (canvasMeta?.cleaned_code) {
+      list.push({ key: "cleaned", label: "整理代码", code: canvasMeta.cleaned_code });
+    }
+    if (canvasMeta?.raw_pseudocode) {
+      list.push({ key: "raw", label: "原始伪代码", code: canvasMeta.raw_pseudocode });
+    }
+    if (canvasMeta?.raw_asm) {
+      list.push({ key: "asm", label: "原始汇编", code: canvasMeta.raw_asm });
+    }
+    return list;
+  }, [canvasMeta]);
+
+  useEffect(() => {
+    if (codeTabs.length > 0 && !codeTabs.some((t) => t.key === codeTab)) {
+      setCodeTab(codeTabs[0].key);
+    }
+  }, [node?.id, codeTabs, codeTab]);
+
+  const handleCopy = (key: string, text: string) => {
+    void navigator.clipboard?.writeText(text);
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1400);
+  };
 
   const mergedTraces = useMemo(() => {
     const out: NodeExecutionTraceEntry[] = [...attachedTraces];
@@ -101,8 +155,21 @@ export const EvidenceDrawer: React.FC<EvidenceDrawerProps> = ({
     }
   };
 
+  const activeCodeTab = codeTabs.find((t) => t.key === codeTab) ?? codeTabs[0] ?? null;
+  const groupMemberNodes = useMemo(() => {
+    if (canvasMeta?.kind !== "group" || !canvasMeta.member_ids?.length) return [];
+    const byId = new Map(allNodes.map((n) => [n.id, n]));
+    return canvasMeta.member_ids
+      .map((id) => byId.get(id))
+      .filter((n): n is GraphNode => Boolean(n));
+  }, [canvasMeta, allNodes]);
+  const isGroupExpanded =
+    node && canvasMeta?.kind === "group"
+      ? (groupExpandState?.[node.id] ?? canvasMeta.collapsed_default === false)
+      : false;
+
   return (
-    <aside className="w-[380px] shrink-0 h-full bg-[var(--bg-canvas)] border-l border-[var(--border-subtle)] flex flex-col overflow-hidden z-20">
+    <aside className="w-[420px] shrink-0 h-full bg-[var(--bg-canvas)] border-l border-[var(--border-subtle)] flex flex-col overflow-hidden z-20">
       <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center justify-between">
         <div className="flex items-center gap-2 min-w-0">
           <span className="px-1.5 py-0.5 rounded text-[10px] font-mono uppercase bg-[var(--bg-card)] text-sky-300">
@@ -150,8 +217,13 @@ export const EvidenceDrawer: React.FC<EvidenceDrawerProps> = ({
 
         <div>
           <div className="text-sm font-semibold text-[var(--text-primary)]">
-            {node.title}
+            {canvasMeta?.semantic_name ? canvasMeta.semantic_name : node.title}
           </div>
+          {canvasMeta?.semantic_name && canvasMeta.semantic_name !== node.title && (
+            <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+              {node.title}
+            </div>
+          )}
           <p className="text-xs text-[var(--text-secondary)] mt-1.5 leading-relaxed">
             {node.summary}
           </p>
@@ -159,6 +231,175 @@ export const EvidenceDrawer: React.FC<EvidenceDrawerProps> = ({
             ID: {node.id}
           </div>
         </div>
+
+        {/* Dual-Name Symbol Anchor Card */}
+        {(canvasMeta?.original_name || canvasMeta?.semantic_name || canvasMeta?.address) && (
+          <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-cyan-500/30 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-cyan-300">符号与地址锚点</span>
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopy(
+                    "anchor",
+                    [canvasMeta?.semantic_name, canvasMeta?.original_name, canvasMeta?.address]
+                      .filter(Boolean)
+                      .join(" "),
+                  )
+                }
+                className="inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                {copiedKey === "anchor" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                复制
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono">
+              {canvasMeta.semantic_name && (
+                <div className="p-1.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+                  <div className="text-[10px] text-[var(--text-muted)]">语义新名</div>
+                  <div className="text-emerald-300 truncate">{canvasMeta.semantic_name}</div>
+                </div>
+              )}
+              {canvasMeta.original_name && (
+                <div className="p-1.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)]">
+                  <div className="text-[10px] text-[var(--text-muted)]">原始名称</div>
+                  <div className="text-[var(--text-primary)] truncate">{canvasMeta.original_name}</div>
+                </div>
+              )}
+              {canvasMeta.address && (
+                <div className="col-span-2 p-1.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex items-center justify-between">
+                  <span className="text-[10px] text-[var(--text-muted)]">地址锚点</span>
+                  <span className="text-cyan-300">{canvasMeta.address}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Dual-Track Code Viewer */}
+        {activeCodeTab && (
+          <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                <Code2 className="w-3.5 h-3.5 text-emerald-400" />
+                双轨代码对照
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopy(`code_${activeCodeTab.key}`, activeCodeTab.code)}
+                className="inline-flex items-center gap-1 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                {copiedKey === `code_${activeCodeTab.key}` ? (
+                  <Check className="w-3 h-3 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                复制代码
+              </button>
+            </div>
+            <div className="flex items-center gap-1 flex-wrap">
+              {codeTabs.map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => setCodeTab(t.key)}
+                  className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition ${
+                    t.key === activeCodeTab.key
+                      ? "bg-emerald-500/20 border border-emerald-500/45 text-emerald-200"
+                      : "bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <pre className="p-2.5 rounded-lg bg-[var(--bg-rail-deep)] border border-[var(--border-subtle)] text-[11px] font-mono text-[var(--text-secondary)] overflow-x-auto max-h-64 whitespace-pre">
+              {activeCodeTab.code}
+            </pre>
+          </div>
+        )}
+
+        {/* Extracted Data Cards */}
+        {canvasMeta?.extracted_data && canvasMeta.extracted_data.length > 0 && (
+          <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-violet-500/30 space-y-2">
+            <div className="text-xs font-semibold text-violet-300 inline-flex items-center gap-1.5">
+              <Database className="w-3.5 h-3.5" />
+              提取数据 ({canvasMeta.extracted_data.length})
+            </div>
+            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+              {canvasMeta.extracted_data.map((item, idx) => (
+                <div
+                  key={`${item.label}_${idx}`}
+                  className="p-2 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] space-y-1 text-[11px] font-mono"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-violet-200 font-semibold truncate">{item.label}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(`data_${idx}`, item.value)}
+                      className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] shrink-0"
+                    >
+                      {copiedKey === `data_${idx}` ? "已复制" : "复制"}
+                    </button>
+                  </div>
+                  <div className="text-[var(--text-primary)] break-all">{item.value}</div>
+                  {item.note && (
+                    <div className="text-[10px] font-sans text-[var(--text-muted)]">{item.note}</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Macro Group Members */}
+        {canvasMeta?.kind === "group" && (
+          <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-indigo-500/35 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-indigo-200">
+                大节点成员 ({groupMemberNodes.length})
+              </span>
+              {onToggleGroup && (
+                <button
+                  type="button"
+                  onClick={() => onToggleGroup(node.id)}
+                  className="px-2.5 py-0.5 rounded-full bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 text-[10px] inline-flex items-center gap-1"
+                >
+                  {isGroupExpanded ? (
+                    <>
+                      <FolderClosed className="w-3 h-3" /> 收拢子图
+                    </>
+                  ) : (
+                    <>
+                      <FolderOpen className="w-3 h-3" /> 展开子图
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            {groupMemberNodes.length > 0 ? (
+              <div className="space-y-1 max-h-40 overflow-y-auto">
+                {groupMemberNodes.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => onSelectNode?.(m)}
+                    className="w-full text-left px-2.5 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] hover:border-indigo-400/50 transition"
+                  >
+                    <div className="text-[11px] font-medium text-[var(--text-primary)] truncate">
+                      {parseCanvasMeta(m)?.semantic_name || m.title}
+                    </div>
+                    <div className="text-[10px] text-[var(--text-muted)] truncate">
+                      {m.summary}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="text-[11px] text-[var(--text-muted)]">暂无关联子节点</div>
+            )}
+          </div>
+        )}
 
         {/* Verdict */}
         <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] space-y-2">
@@ -209,6 +450,51 @@ export const EvidenceDrawer: React.FC<EvidenceDrawerProps> = ({
             <RefreshCw className="w-3 h-3" /> 修订/传 Stale
           </button>
         </div>
+
+        {/* Direct Human Hint Form */}
+        {onSendHint && (
+          <div className="p-3 rounded-xl bg-[var(--bg-card)] border border-sky-500/30 space-y-2">
+            <div className="text-xs font-semibold text-sky-300 inline-flex items-center gap-1.5">
+              <MessageSquarePlus className="w-3.5 h-3.5" />
+              针对此节点给 AI 下 Hint
+            </div>
+            <textarea
+              value={hintDraft}
+              onChange={(e) => setHintDraft(e.target.value)}
+              rows={2}
+              placeholder="例如：这不是标准 TEA，注意 0x401844 的魔改 Delta 常数，重写解密逻辑"
+              className="w-full rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-sky-400/60 resize-y"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={!hintDraft.trim()}
+                onClick={() => {
+                  const txt = hintDraft.trim();
+                  if (!txt) return;
+                  void onSendHint(node, txt, false);
+                  setHintDraft("");
+                }}
+                className="py-1.5 px-2.5 rounded-full bg-sky-500/15 border border-sky-500/40 text-sky-200 text-[11px] font-medium hover:bg-sky-500/25 disabled:opacity-40 transition"
+              >
+                发送 Hint
+              </button>
+              <button
+                type="button"
+                disabled={!hintDraft.trim()}
+                onClick={() => {
+                  const txt = hintDraft.trim();
+                  if (!txt) return;
+                  void onSendHint(node, txt, true);
+                  setHintDraft("");
+                }}
+                className="py-1.5 px-2.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[11px] font-medium hover:bg-amber-500/25 disabled:opacity-40 transition"
+              >
+                Hint 并标 STALE
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* HTTP Diff */}
         {preview?.http_diff && (

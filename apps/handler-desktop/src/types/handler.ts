@@ -211,6 +211,27 @@ export interface GraphEdge {
   created_at: string;
 }
 
+export interface CanvasExtractedDatum {
+  label: string;
+  value: string;
+  note?: string;
+}
+
+export interface CanvasNodeMeta {
+  kind?: "entity" | "data" | "analysis" | "group" | "finding" | "capability" | string;
+  original_name?: string;
+  semantic_name?: string;
+  address?: string;
+  raw_pseudocode?: string;
+  cleaned_code?: string;
+  raw_asm?: string;
+  extracted_data?: CanvasExtractedDatum[];
+  edge_labels?: Record<string, string>;
+  group_id?: string;
+  member_ids?: string[];
+  collapsed_default?: boolean;
+}
+
 export interface ResearchGraph {
   run: RunRecord;
   nodes: GraphNode[];

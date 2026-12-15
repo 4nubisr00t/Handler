@@ -136,7 +136,12 @@ fn spawn_with_windows_python_fallback(
 
     let mut candidates: Vec<String> = if cfg!(windows) && low == "python3" {
         vec!["python".to_string(), "python3".to_string()]
-    } else if cfg!(windows) && matches!(low.as_str(), "uvx" | "uv") {
+    } else if cfg!(windows)
+        && matches!(
+            low.as_str(),
+            "uvx" | "uv" | "ida-pro-mcp" | "idalib-mcp" | "mcp-reva"
+        )
+    {
         let mut list = vec![format!("{trimmed}.exe"), trimmed.to_string()];
         if let Ok(home) = std::env::var("USERPROFILE") {
             let local_bin = std::path::PathBuf::from(&home)

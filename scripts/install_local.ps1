@@ -77,6 +77,11 @@ foreach ($sub in @("prompts", "weapons")) {
     if (Test-Path $src) { Copy-Item -Recurse $src $dst }
 }
 
+$KbSrc = Join-Path $RepoRoot "kb"
+$KbSeedDst = Join-Path $InstallDir "kb_seed"
+if (Test-Path $KbSeedDst) { Remove-Item -Recurse -Force $KbSeedDst }
+if (Test-Path $KbSrc) { Copy-Item -Recurse $KbSrc $KbSeedDst }
+
 # Copy Apache-2.0 built-in skills cleanly without AGPL external packs
 $SkillsDst = Join-Path $InstallDir "skills"
 if (Test-Path $SkillsDst) { Remove-Item -Recurse -Force $SkillsDst }

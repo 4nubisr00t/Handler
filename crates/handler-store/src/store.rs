@@ -349,6 +349,49 @@ impl GraphStore {
             .ok_or_else(|| StoreError::NodeNotFound(node_id.to_string()))
     }
 
+    /// Updates mutable canvas fields (`title`, `summary`, `metadata_json`, `parent_node_ids`)
+    /// on an existing `GraphNode` without touching verdict or revision state.
+    pub fn update_node_content(
+        &self,
+        node_id: &str,
+        title: Option<&str>,
+        summary: Option<&str>,
+        metadata_json: Option<&str>,
+        parent_node_ids: Option<&[String]>,
+    ) -> StoreResult<GraphNode> {
+        let mut updated = self.get_node(node_id)?;
+        if let Some(t) = title {
+            updated.title = t.to_string();
+        }
+        if let Some(s) = summary {
+            updated.summary = s.to_string();
+        }
+        if let Some(m) = metadata_json {
+            updated.metadata_json = Some(m.to_string());
+        }
+        if let Some(parents) = parent_node_ids {
+            updated.parent_node_ids = parents.to_vec();
+        }
+        validate_node_invariants(&updated)?;
+        let parent_json = serde_json::to_string(&updated.parent_node_ids)?;
+        self.conn.execute(
+            "UPDATE graph_nodes
+             SET title = ?1, summary = ?2, metadata_json = ?3, parent_node_ids_json = ?4
+             WHERE id = ?5",
+            params![
+                updated.title,
+                updated.summary,
+                updated.metadata_json,
+                parent_json,
+                node_id
+            ],
+        )?;
+        self.emit(GraphEvent::NodeInserted {
+            node: updated.clone(),
+        });
+        Ok(updated)
+    }
+
     /// Updates a node's verdict after validating the verdict and enforcing `evidence_path` for `Confirmed`.
     pub fn update_node_verdict(&self, node_id: &str, verdict: &Verdict) -> StoreResult<()> {
         verdict.validate()?;

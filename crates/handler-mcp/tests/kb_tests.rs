@@ -45,12 +45,17 @@ async fn kb_native_mcp_all_six_tools_and_fault_tolerant_offline_rebuild() {
             "run_kb",
             "act_search",
             &ws.artifacts_dir(),
-            4096,
+            16384,
         )
         .await
         .expect("kb_search");
     assert!(!search_out.is_error);
-    let search_val: Value = serde_json::from_str(&search_out.inline_text).unwrap();
+    let search_raw = if search_out.truncated {
+        fs::read_to_string(search_out.artifact_path.as_ref().expect("artifact_path")).unwrap()
+    } else {
+        search_out.inline_text.clone()
+    };
+    let search_val: Value = serde_json::from_str(&search_raw).unwrap();
     let results = search_val["results"].as_array().unwrap();
     assert!(!results.is_empty());
     assert!(results.iter().any(|r| r["path"].as_str().unwrap().contains("sqli-three-gate.md")));
@@ -181,4 +186,88 @@ async fn kb_native_mcp_all_six_tools_and_fault_tolerant_offline_rebuild() {
     assert!(!del_out.is_error);
     assert!(!kb_root.join(&created_rel).exists());
     assert!(kb_root.join(".trash").join(&created_rel).is_file());
+}
+
+#[tokio::test]
+async fn curated_56_kb_entries_bootstrap_and_fts5_precision_search() {
+    let temp = TempDir::new().expect("temp dir");
+    let kb_root = temp.path().join("kb");
+    let db_path = temp.path().join("kb_index.db");
+    let ws = Workspace::init(temp.path(), "kb-curated-ws").expect("init ws");
+
+    // 1. Pre-populate an existing workspace with a custom user note and pre-built index
+    fs::create_dir_all(kb_root.join("01-Web")).expect("create 01-Web");
+    let custom_note = kb_root.join("01-Web/my-custom-note.md");
+    fs::write(
+        &custom_note,
+        "---\ntitle: My Custom Note\ncategory: 01-Web\ntags: [custom]\n---\nOriginal user body.\n",
+    )
+    .expect("write custom note");
+    {
+        let _initial = KnowledgeBaseEngine::open(kb_root.clone(), db_path.clone())
+            .expect("open initial kb engine");
+    }
+
+    // 2. Upgrade bootstrap should materialize all 56 curated entries without clobbering custom note
+    bootstrap_default_kb(&kb_root).expect("bootstrap curated 56 kb");
+    assert!(kb_root.join(".kb_v065_curated56").is_file());
+    assert!(kb_root.join(".kb_needs_reindex").is_file());
+    assert_eq!(
+        fs::read_to_string(&custom_note).unwrap(),
+        "---\ntitle: My Custom Note\ncategory: 01-Web\ntags: [custom]\n---\nOriginal user body.\n"
+    );
+
+    let count_md = |cat: &str| -> usize {
+        fs::read_dir(kb_root.join(cat))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+            .count()
+    };
+    assert!(count_md("02-Pwn") >= 24);
+    assert!(count_md("03-Reverse") >= 16);
+    assert!(count_md("01-Web") >= 11); // 10 curated + 1 custom note
+    assert!(count_md("07-Mobile") >= 6);
+
+    // 3. Reopening engine clears .kb_needs_reindex and indexes all curated entries
+    let engine = Arc::new(
+        KnowledgeBaseEngine::open(kb_root.clone(), db_path).expect("reopen upgraded kb engine"),
+    );
+    assert!(!kb_root.join(".kb_needs_reindex").exists());
+
+    let mut hub = McpHub::empty();
+    hub.register_builtin(Arc::new(KnowledgeBaseMcpServer::new(Arc::clone(&engine))));
+
+    for (query, category, expected_file) in [
+        ("apple2", "02-Pwn", "glibc-house-of-apple2.md"),
+        ("NtQueryInformationProcess", "03-Reverse", "antidebug-windows-peb-ntquery.md"),
+        ("CVE-2025-55182", "01-Web", "high-freq-cve-prerequisites-table.md"),
+        ("SSL Pinning", "07-Mobile", "android-ssl-pinning-and-root-bypass.md"),
+    ] {
+        let out = hub
+            .call_tool(
+                "knowledge_base:kb_search",
+                json!({ "query": query, "category": category }),
+                "run_kb_curated",
+                "act_search",
+                &ws.artifacts_dir(),
+                16384,
+            )
+            .await
+            .expect("kb_search");
+        assert!(!out.is_error, "kb_search error for {query}: {}", out.inline_text);
+        let raw = if out.truncated {
+            fs::read_to_string(out.artifact_path.as_ref().expect("artifact_path")).unwrap()
+        } else {
+            out.inline_text.clone()
+        };
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        let results = val["results"].as_array().unwrap();
+        assert!(
+            results
+                .iter()
+                .any(|r| r["path"].as_str().unwrap_or("").contains(expected_file)),
+            "expected {expected_file} for query={query} in {category}, got: {results:?}"
+        );
+    }
 }

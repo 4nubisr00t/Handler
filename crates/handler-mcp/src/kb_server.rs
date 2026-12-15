@@ -139,6 +139,68 @@ pub struct KbDiskConfig {
     pub mounted_roots: Vec<String>,
 }
 
+fn resolve_curated_kb_seed_dir(kb_root: &Path) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("HANDLER_KB_SEED_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if !env_dir.trim().is_empty() && p.is_dir() {
+            return Some(p);
+        }
+    }
+    let kb_canon = fs::canonicalize(kb_root).ok();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let seed = exe_dir.join("kb_seed");
+            if seed.is_dir() {
+                return Some(seed);
+            }
+            let sibling_kb = exe_dir.join("kb");
+            if sibling_kb.is_dir()
+                && fs::canonicalize(&sibling_kb).ok().as_ref() != kb_canon.as_ref()
+            {
+                return Some(sibling_kb);
+            }
+        }
+    }
+    let repo_kb = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kb");
+    if repo_kb.is_dir() && fs::canonicalize(&repo_kb).ok().as_ref() != kb_canon.as_ref() {
+        return Some(repo_kb);
+    }
+    None
+}
+
+fn copy_curated_kb_md_files(
+    seed_root: &Path,
+    dir: &Path,
+    kb_root: &Path,
+) -> std::io::Result<usize> {
+    let mut copied = 0usize;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(0);
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || name == "__pycache__" {
+            continue;
+        }
+        if p.is_dir() {
+            copied += copy_curated_kb_md_files(seed_root, &p, kb_root)?;
+        } else if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+            if let Ok(rel) = p.strip_prefix(seed_root) {
+                let dst = kb_root.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if !dst.exists() {
+                    fs::copy(&p, &dst)?;
+                    copied += 1;
+                }
+            }
+        }
+    }
+    Ok(copied)
+}
+
 /// Bootstraps the official 13-direction Knowledge Base skeleton and starter entries when empty.
 pub fn bootstrap_default_kb(kb_root: &Path) -> std::io::Result<()> {
     fs::create_dir_all(kb_root)?;
@@ -204,6 +266,19 @@ pub fn bootstrap_default_kb(kb_root: &Path) -> std::io::Result<()> {
             }
         }
     }
+
+    // Materialize curated RE/Pwn/Web/Mobile KB entries from filesystem seed once per kb_root
+    // (keeps zero exploit payload literals inside compiled binaries and never overwrites user files).
+    let curated_stamp = kb_root.join(".kb_v065_curated56");
+    if !curated_stamp.is_file() {
+        if let Some(seed_dir) = resolve_curated_kb_seed_dir(kb_root) {
+            let copied = copy_curated_kb_md_files(&seed_dir, &seed_dir, kb_root)?;
+            fs::write(&curated_stamp, b"0.6.5-kb56")?;
+            if copied > 0 {
+                let _ = fs::write(kb_root.join(".kb_needs_reindex"), b"1");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -233,14 +308,19 @@ impl KnowledgeBaseEngine {
                     .ok()
             })
             .unwrap_or(0);
+        let reindex_marker = kb_root.join(".kb_needs_reindex");
+        let needs_reindex = existing_count == 0 || reindex_marker.is_file();
         let engine = Self {
             inner: Mutex::new(KbEngineInner {
                 kb_root,
                 index_db_path,
             }),
         };
-        if existing_count == 0 {
+        if needs_reindex {
             let _ = engine.rebuild_index(false)?;
+            if reindex_marker.is_file() {
+                let _ = fs::remove_file(&reindex_marker);
+            }
         }
         Ok(engine)
     }

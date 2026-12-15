@@ -1,6 +1,7 @@
 import ELK from "elkjs/lib/elk.bundled.js";
 import { MarkerType, type Edge, type Node } from "@xyflow/react";
 import type {
+  CanvasNodeMeta,
   GraphNode,
   NodeClaimLock,
   NodeExecutionTraceEntry,
@@ -9,8 +10,8 @@ import type {
 
 const elk = new ELK();
 
-const NODE_WIDTH = 276;
-const NODE_HEIGHT = 110;
+const NODE_WIDTH = 280;
+const NODE_HEIGHT = 124;
 const HUB_WIDTH = 248;
 const HUB_HEIGHT = 76;
 
@@ -21,6 +22,25 @@ export interface ResearchNodeData extends Record<string, unknown> {
   direction?: "DOWN" | "RIGHT";
   hubKind?: "root" | "phase" | null;
   childCount?: number;
+  canvasMeta?: CanvasNodeMeta | null;
+  isGroupCollapsed?: boolean;
+  groupMemberCount?: number;
+  onToggleGroup?: (groupId: string) => void;
+}
+
+export function parseCanvasMeta(node: GraphNode): CanvasNodeMeta | null {
+  if (!node.metadata_json) return null;
+  try {
+    const parsed = JSON.parse(node.metadata_json) as {
+      canvas_meta?: CanvasNodeMeta;
+    };
+    if (parsed && typeof parsed.canvas_meta === "object" && parsed.canvas_meta !== null) {
+      return parsed.canvas_meta;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 type PhaseKey = "recon" | "analysis" | "exploit" | "pivot" | "confirmed";
@@ -110,6 +130,8 @@ export async function layoutResearchGraph(
   direction: "DOWN" | "RIGHT" = "DOWN",
   claimLocks: NodeClaimLock[] = [],
   showRawActions = false,
+  groupExpandState?: Record<string, boolean>,
+  onToggleGroup?: (groupId: string) => void,
 ): Promise<{ nodes: Node<ResearchNodeData>[]; edges: Edge[] }> {
   if (graph.nodes.length === 0) {
     return { nodes: [], edges: [] };
@@ -117,6 +139,46 @@ export async function layoutResearchGraph(
 
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
   const claimMap = new Map(claimLocks.map((c) => [c.node_id, c]));
+  const metaMap = new Map<string, CanvasNodeMeta>();
+  for (const n of graph.nodes) {
+    const cm = parseCanvasMeta(n);
+    if (cm) metaMap.set(n.id, cm);
+  }
+
+  const hiddenMemberToGroup = new Map<string, string>();
+  const groupStateMap = new Map<string, { isCollapsed: boolean; memberCount: number }>();
+  const expandedGroups: Array<{ id: string; memberIds: string[] }> = [];
+  for (const n of graph.nodes) {
+    const cm = metaMap.get(n.id);
+    if (cm?.kind === "group" && Array.isArray(cm.member_ids) && cm.member_ids.length > 0) {
+      const explicit = groupExpandState?.[n.id];
+      const isExpanded = explicit !== undefined ? explicit : cm.collapsed_default === false;
+      const isCollapsed = !isExpanded;
+      groupStateMap.set(n.id, { isCollapsed, memberCount: cm.member_ids.length });
+      if (isCollapsed) {
+        for (const mid of cm.member_ids) {
+          if (mid && mid !== n.id && nodeMap.has(mid)) {
+            hiddenMemberToGroup.set(mid, n.id);
+          }
+        }
+      } else {
+        expandedGroups.push({
+          id: n.id,
+          memberIds: cm.member_ids.filter((mid) => mid && mid !== n.id && nodeMap.has(mid)),
+        });
+      }
+    }
+  }
+
+  const resolveEndpoint = (id: string): string => {
+    let cur = id;
+    const seen = new Set<string>();
+    while (hiddenMemberToGroup.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = hiddenMemberToGroup.get(cur)!;
+    }
+    return cur;
+  };
 
   const isGraphNoiseNode = (n: GraphNode) => {
     if (showRawActions) return false;
@@ -183,7 +245,9 @@ export async function layoutResearchGraph(
   const isTrivialAction = (n: GraphNode) =>
     isGraphNoiseNode(n) || dedupDroppedIds.has(n.id);
 
-  const visibleNodes = graph.nodes.filter((n) => !isTrivialAction(n));
+  const visibleNodes = graph.nodes.filter(
+    (n) => !isTrivialAction(n) && !hiddenMemberToGroup.has(n.id),
+  );
   const effectiveNodes = visibleNodes.length > 0 ? visibleNodes : graph.nodes;
   const visibleIds = new Set(effectiveNodes.map((n) => n.id));
 
@@ -233,37 +297,42 @@ export async function layoutResearchGraph(
     }
   }
 
-  // Re-link persisted edges across collapsed action nodes
+  // Re-link persisted edges across collapsed action nodes AND collapsed macro group nodes
   const relinkedEdges: typeof graph.edges = [];
   const seenEdgeKey = new Set<string>();
   for (const e of graph.edges) {
-    if (!visibleIds.has(e.from_node)) continue;
-    if (visibleIds.has(e.to_node) && e.from_node !== e.to_node) {
-      const k = `${e.from_node}->${e.to_node}:${e.relation}`;
+    const src = resolveEndpoint(e.from_node);
+    const dst = resolveEndpoint(e.to_node);
+    if (src === dst) continue;
+    if (!visibleIds.has(src)) continue;
+    if (visibleIds.has(dst)) {
+      const k = `${src}->${dst}:${e.relation}`;
       if (!seenEdgeKey.has(k)) {
         seenEdgeKey.add(k);
-        relinkedEdges.push(e);
+        relinkedEdges.push({ ...e, from_node: src, to_node: dst });
       }
     } else if (!visibleIds.has(e.to_node)) {
       const queue = [e.to_node];
-      const visited = new Set<string>([e.from_node]);
+      const visited = new Set<string>([src]);
       while (queue.length > 0) {
         const cur = queue.shift()!;
         if (visited.has(cur)) continue;
         visited.add(cur);
-        for (const nxt of outgoing.get(cur) ?? []) {
-          if (visibleIds.has(nxt) && nxt !== e.from_node) {
-            const k = `${e.from_node}->${nxt}:${e.relation}`;
+        for (const nxtRaw of outgoing.get(cur) ?? []) {
+          const nxt = resolveEndpoint(nxtRaw);
+          if (visibleIds.has(nxt) && nxt !== src) {
+            const k = `${src}->${nxt}:${e.relation}`;
             if (!seenEdgeKey.has(k)) {
               seenEdgeKey.add(k);
               relinkedEdges.push({
                 ...e,
                 id: `${e.id}_${nxt}`,
+                from_node: src,
                 to_node: nxt,
               });
             }
-          } else if (!visited.has(nxt)) {
-            queue.push(nxt);
+          } else if (!visited.has(nxtRaw)) {
+            queue.push(nxtRaw);
           }
         }
       }
@@ -303,7 +372,8 @@ export async function layoutResearchGraph(
       n.node_type === "surface" ||
       n.verdict_status === "confirmed" ||
       n.is_stale ||
-      n.node_type === "lesson";
+      n.node_type === "lesson" ||
+      metaMap.has(n.id);
 
     let selectedNodes = orderedNodes;
     if (orderedNodes.length > 15) {
@@ -370,17 +440,40 @@ export async function layoutResearchGraph(
     };
 
     for (const e of relinkedEdges) {
-      pushCausalEdge(e.from_node, e.to_node, e.relation, e.id);
+      const customLabel = metaMap.get(e.to_node)?.edge_labels?.[e.from_node];
+      pushCausalEdge(e.from_node, e.to_node, customLabel || e.relation, e.id);
     }
     for (const n of selectedNodes) {
-      for (const pid of n.parent_node_ids ?? []) {
+      for (const pidRaw of n.parent_node_ids ?? []) {
+        const pid = resolveEndpoint(pidRaw);
+        const customLabel =
+          metaMap.get(n.id)?.edge_labels?.[pidRaw] ??
+          metaMap.get(n.id)?.edge_labels?.[pid];
         const rel =
-          n.node_type === "capability"
+          customLabel ||
+          (n.node_type === "capability"
             ? "unlocks"
             : n.node_type === "finding"
               ? "verifies"
-              : "derives";
+              : "derives");
         pushCausalEdge(pid, n.id, rel, `edge_parent_${pid}_${n.id}`);
+      }
+    }
+    for (const eg of expandedGroups) {
+      const memberSet = new Set(eg.memberIds);
+      for (const mid of eg.memberIds) {
+        if (!keptSet.has(mid)) continue;
+        const mnode = nodeMap.get(mid);
+        const hasInternalOrGroupParent =
+          (mnode?.parent_node_ids ?? []).some(
+            (p) => p === eg.id || memberSet.has(p),
+          ) ||
+          relinkedEdges.some(
+            (e) => e.to_node === mid && (e.from_node === eg.id || memberSet.has(e.from_node)),
+          );
+        if (!hasInternalOrGroupParent) {
+          pushCausalEdge(eg.id, mid, "contains", `edge_group_expand_${eg.id}_${mid}`);
+        }
       }
     }
 
@@ -534,6 +627,8 @@ export async function layoutResearchGraph(
       x: (index % 3) * (NODE_WIDTH + 48),
       y: Math.floor(index / 3) * (NODE_HEIGHT + 64),
     };
+    const cm = it.hubKind ? null : (metaMap.get(it.node.id) ?? null);
+    const gs = it.hubKind ? undefined : groupStateMap.get(it.node.id);
     return {
       id: it.node.id,
       type: "researchNode",
@@ -545,27 +640,41 @@ export async function layoutResearchGraph(
         direction,
         hubKind: it.hubKind,
         childCount: it.childCount,
+        canvasMeta: cm,
+        isGroupCollapsed: gs?.isCollapsed,
+        groupMemberCount: gs?.memberCount,
+        onToggleGroup,
       },
     };
   });
 
   const edges: Edge[] = layoutEdges.map((e) => {
-    const isBranch = e.relation === "branches_to";
-    const isUnlock = e.relation === "unlocks";
-    const isRequire = e.relation === "requires";
+    const lowRel = e.relation.toLowerCase();
+    const isBranch = lowRel === "branches_to";
+    const isUnlock = lowRel === "unlocks";
+    const isRequire = lowRel === "requires";
+    const isCalls = lowRel === "calls" || lowRel.includes("call");
+    const isExtracts = lowRel === "extracts" || lowRel === "produces" || lowRel === "decrypts";
+    const isRefutes = lowRel === "refutes" || lowRel === "disproves";
     const isVerify =
-      e.relation === "verifies" || e.relation === "produces" || e.relation === "judged_by";
+      lowRel === "verifies" || lowRel === "confirms" || lowRel === "judged_by";
     const stroke = e.toStale
       ? "#f59e0b"
-      : isVerify
-        ? "#10b981"
-        : isUnlock
-          ? "#818cf8"
-          : isRequire
-            ? "#fbbf24"
-            : isBranch
-              ? "#38bdf8"
-              : "#52525b";
+      : isRefutes
+        ? "#fb7185"
+        : isVerify
+          ? "#10b981"
+          : isCalls
+            ? "#22d3ee"
+            : isExtracts
+              ? "#a78bfa"
+              : isUnlock
+                ? "#818cf8"
+                : isRequire
+                  ? "#fbbf24"
+                  : isBranch
+                    ? "#38bdf8"
+                    : "#52525b";
     return {
       id: e.id,
       type: "smoothstep",
@@ -575,7 +684,7 @@ export async function layoutResearchGraph(
       animated: e.toStale || isUnlock,
       style: {
         stroke,
-        strokeWidth: isBranch || isUnlock || isVerify ? 2 : e.toStale ? 2.1 : 1.6,
+        strokeWidth: isBranch || isUnlock || isVerify || isCalls || isExtracts ? 2 : e.toStale ? 2.1 : 1.6,
         strokeDasharray: e.toStale ? "5 4" : isRequire ? "3 3" : undefined,
       },
       labelStyle: {

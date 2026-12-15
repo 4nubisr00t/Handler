@@ -172,7 +172,7 @@ pub fn ensure_builtin_skill_bundle(skills_root: &Path, slug: &str) -> anyhow::Re
 ///   of `.py` files never stall UI cold start (<1.5s budget).
 pub fn ensure_embedded_builtin_skills(skills_root: &Path) -> anyhow::Result<usize> {
     let builtin_dir = skills_root.join("builtin");
-    let md_stamp = builtin_dir.join(".md_v064");
+    let md_stamp = builtin_dir.join(".md_v065_re12_pwn12");
     if md_stamp.is_file() {
         return Ok(0);
     }
@@ -234,12 +234,12 @@ pub fn ensure_embedded_builtin_skills(skills_root: &Path) -> anyhow::Result<usiz
     let reg_path = skills_root.join("registry.json");
     let refresh_reg = !reg_path.is_file()
         || fs::read_to_string(&reg_path)
-            .map(|r| !r.contains("\"version\": \"0.6.4\""))
+            .map(|r| !r.contains("\"version\": \"0.6.5\"") || !r.contains("\"count\": 72"))
             .unwrap_or(true);
     if refresh_reg {
         let _ = fs::write(&reg_path, builtin_skills_data::BUILTIN_SKILLS_REGISTRY_JSON);
     }
-    let _ = fs::write(&md_stamp, b"0.6.4");
+    let _ = fs::write(&md_stamp, b"0.6.5");
 
     // Materialize scripts/, references/, examples/ off the critical cold-start path
     // (short defer avoids NTFS / Windows Defender contention with initial SkillRegistry scan).
@@ -267,7 +267,7 @@ pub fn ensure_embedded_builtin_skills(skills_root: &Path) -> anyhow::Result<usiz
                 let _ = fs::write(&target, body);
             }
         }
-        let _ = fs::write(bdir.join(".bundle_v064"), b"0.6.4");
+        let _ = fs::write(bdir.join(".bundle_v065_bin24"), b"0.6.5");
     });
 
     Ok(written)

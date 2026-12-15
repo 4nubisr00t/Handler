@@ -16,6 +16,10 @@ import {
   AlertTriangle,
   Award,
   CheckCircle2,
+  Code2,
+  Database,
+  FolderClosed,
+  FolderOpen,
   GitBranch,
   Lock,
   Maximize2,
@@ -29,6 +33,7 @@ import {
   branchHypothesisFromNode,
   claimGraphNode,
   distillRunToBrain,
+  injectRunUserMessage,
   markNodeStale,
   releaseGraphNode,
   reviseNodeVerdict,
@@ -41,19 +46,48 @@ import type {
   ResearchGraph,
   TeamRoomStatus,
 } from "../types/handler";
-import { layoutResearchGraph, type ResearchNodeData } from "../utils/elkLayout";
+import { layoutResearchGraph, parseCanvasMeta, type ResearchNodeData } from "../utils/elkLayout";
 import { EvidenceDrawer } from "./EvidenceDrawer";
 
 function nodeAccent(
   type: NodeType,
   verdict?: string | null,
   isStale?: boolean,
+  canvasKind?: string,
 ): { border: string; badge: string; label: string } {
   if (isStale) {
     return {
       border: "border-dashed border-amber-400/80 bg-amber-500/10",
       badge: "bg-amber-500/25 text-amber-200",
       label: "STALE",
+    };
+  }
+  if (canvasKind === "group") {
+    return {
+      border: "border-indigo-400/75 bg-indigo-500/12",
+      badge: "bg-indigo-500/25 text-indigo-200",
+      label: "大节点",
+    };
+  }
+  if (canvasKind === "entity") {
+    return {
+      border: "border-cyan-400/70 bg-cyan-500/10",
+      badge: "bg-cyan-500/20 text-cyan-200",
+      label: "函数/对象",
+    };
+  }
+  if (canvasKind === "data") {
+    return {
+      border: "border-violet-400/70 bg-violet-500/10",
+      badge: "bg-violet-500/20 text-violet-200",
+      label: "数据提取",
+    };
+  }
+  if (canvasKind === "analysis" && !verdict) {
+    return {
+      border: "border-[var(--border-strong)] bg-[var(--bg-card)]",
+      badge: "bg-sky-500/15 text-sky-300",
+      label: "推演",
     };
   }
   if (type === "capability") {
@@ -224,11 +258,20 @@ const ResearchNodeCard: React.FC<NodeProps<Node<ResearchNodeData>>> = React.memo
     );
   }
 
-  const style = nodeAccent(n.node_type, n.verdict_status, n.is_stale);
+  const cm = data.canvasMeta;
+  const style = nodeAccent(n.node_type, n.verdict_status, n.is_stale, cm?.kind);
+  const isGroup = cm?.kind === "group";
+  const isGroupCollapsed = data.isGroupCollapsed ?? cm?.collapsed_default !== false;
+  const memberCount = data.groupMemberCount ?? cm?.member_ids?.length ?? 0;
+  const hasCodeTabs = Boolean(cm?.cleaned_code || cm?.raw_pseudocode || cm?.raw_asm);
+  const dataCount = cm?.extracted_data?.length ?? 0;
+  const dualAnchor = [cm?.original_name, cm?.address ? `@ ${cm.address}` : ""]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <div
-      className={`w-[276px] rounded-2xl border p-3 shadow-lg transition ${style.border} ${
+      className={`w-[280px] rounded-2xl border p-3 shadow-lg transition ${style.border} ${
         selected ? "ring-2 ring-[var(--accent-primary)]" : ""
       }`}
     >
@@ -238,12 +281,22 @@ const ResearchNodeCard: React.FC<NodeProps<Node<ResearchNodeData>>> = React.memo
         className="!w-2 !h-2 !bg-zinc-500 !border-0"
       />
       <div className="flex items-center justify-between gap-1.5 mb-1.5">
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1 min-w-0 flex-wrap">
           <span
             className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold ${style.badge}`}
           >
-            {style.label}
+            {isGroup ? `大节点 · ${memberCount} 项` : style.label}
           </span>
+          {hasCodeTabs && (
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 inline-flex items-center gap-0.5">
+              <Code2 className="w-2.5 h-2.5" /> 代码
+            </span>
+          )}
+          {dataCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-violet-500/15 text-violet-300 inline-flex items-center gap-0.5">
+              <Database className="w-2.5 h-2.5" /> {dataCount}
+            </span>
+          )}
           {traceCount > 0 && (
             <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-sky-500/15 text-sky-300">
               {traceCount} 步
@@ -255,7 +308,27 @@ const ResearchNodeCard: React.FC<NodeProps<Node<ResearchNodeData>>> = React.memo
             </span>
           )}
         </div>
-        {claim ? (
+        {isGroup && data.onToggleGroup ? (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              data.onToggleGroup?.(n.id);
+            }}
+            className="px-2 py-0.5 rounded-full bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-200 text-[10px] font-medium inline-flex items-center gap-1 shrink-0 transition"
+            title={isGroupCollapsed ? "展开大节点内部调用子图" : "收拢大节点"}
+          >
+            {isGroupCollapsed ? (
+              <>
+                <FolderOpen className="w-2.5 h-2.5" /> 展开
+              </>
+            ) : (
+              <>
+                <FolderClosed className="w-2.5 h-2.5" /> 收拢
+              </>
+            )}
+          </button>
+        ) : claim ? (
           <span className="px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-200 text-[10px] font-medium flex items-center gap-1 shrink-0">
             <Lock className="w-2.5 h-2.5" /> {claim.member_name}
           </span>
@@ -271,9 +344,14 @@ const ResearchNodeCard: React.FC<NodeProps<Node<ResearchNodeData>>> = React.memo
       </div>
 
       <div className="text-xs font-semibold text-[var(--text-primary)] line-clamp-2 leading-snug">
-        {n.title}
+        {cm?.semantic_name ? cm.semantic_name : n.title}
       </div>
-      <div className="text-[11px] text-[var(--text-secondary)] line-clamp-3 mt-1 leading-snug">
+      {dualAnchor && (
+        <div className="text-[10px] font-mono text-cyan-300/85 truncate mt-0.5">
+          {dualAnchor}
+        </div>
+      )}
+      <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2 mt-1 leading-snug">
         {formatConciseSummary(n.summary)}
       </div>
 
@@ -313,11 +391,22 @@ export const ResearchGraphView: React.FC<ResearchGraphViewProps> = ({
   const [conciseTree, setConciseTree] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
+  const [groupExpandState, setGroupExpandState] = useState<Record<string, boolean>>({});
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
     node: GraphNode;
   } | null>(null);
+
+  const handleToggleGroup = useCallback((groupId: string) => {
+    setGroupExpandState((prev) => {
+      const target = graph?.nodes.find((n) => n.id === groupId);
+      const cm = target ? parseCanvasMeta(target) : null;
+      const curExpanded =
+        prev[groupId] !== undefined ? prev[groupId] : cm?.collapsed_default === false;
+      return { ...prev, [groupId]: !curExpanded };
+    });
+  }, [graph]);
 
   useEffect(() => {
     if (!focusedNodeId || !graph) return;
@@ -344,6 +433,8 @@ export const ResearchGraphView: React.FC<ResearchGraphViewProps> = ({
       direction,
       teamStatus.claims,
       !conciseTree,
+      groupExpandState,
+      handleToggleGroup,
     );
     setNodes(res.nodes);
     setEdges(res.edges);
@@ -351,11 +442,21 @@ export const ResearchGraphView: React.FC<ResearchGraphViewProps> = ({
       const refreshed = graph.nodes.find((n) => n.id === selectedNode.id) ?? null;
       setSelectedNode(refreshed);
     }
-  }, [graph, direction, conciseTree, teamStatus.claims, setNodes, setEdges, selectedNode]);
+  }, [
+    graph,
+    direction,
+    conciseTree,
+    teamStatus.claims,
+    groupExpandState,
+    handleToggleGroup,
+    setNodes,
+    setEdges,
+    selectedNode,
+  ]);
 
   useEffect(() => {
     void rebuildLayout();
-  }, [graph, direction, conciseTree, teamStatus.claims]);
+  }, [graph, direction, conciseTree, teamStatus.claims, groupExpandState]);
 
   const selectedTraces: NodeExecutionTraceEntry[] = selectedNode
     ? nodes.find((rn) => rn.id === selectedNode.id)?.data.attachedTraces ?? []
@@ -452,6 +553,59 @@ export const ResearchGraphView: React.FC<ResearchGraphViewProps> = ({
     }
   };
 
+  const handleSendHint = async (node: GraphNode, hintText: string, markStale: boolean) => {
+    const clean = hintText.trim();
+    if (!clean) return;
+    const cm = parseCanvasMeta(node);
+    const anchorParts = [
+      cm?.semantic_name ? `语义名: ${cm.semantic_name}` : "",
+      cm?.original_name ? `原名: ${cm.original_name}` : "",
+      cm?.address ? `地址: ${cm.address}` : "",
+    ]
+      .filter(Boolean)
+      .join(" | ");
+    const msg = `[人类节点 Hint · ${node.title}${anchorParts ? ` (${anchorParts})` : ""} | node_id=${node.id}]\n${clean}`;
+    try {
+      await injectRunUserMessage(workspacePath, node.run_id, msg);
+      if (markStale) {
+        await reviseNodeVerdict({
+          workspace_path: workspacePath,
+          run_id: node.run_id,
+          node_id: node.id,
+          status: "needs_verify",
+          reason: `人类 Hint: ${clean}`,
+          confidence: 0.5,
+          evidence_path: node.evidence_path ?? null,
+        });
+      }
+      await onRefreshGraph();
+      onStatusToast(
+        markStale ? "已向 AI 下达 Hint 并将下游标为 STALE" : "已向当前会话注入节点 Hint",
+      );
+    } catch (e) {
+      onStatusToast(`发送 Hint 失败: ${String(e)}`);
+    }
+  };
+
+  const groupNodes = (graph?.nodes ?? []).filter((n) => {
+    const cm = parseCanvasMeta(n);
+    return cm?.kind === "group" && (cm.member_ids?.length ?? 0) > 0;
+  });
+  const anyGroupExpanded = groupNodes.some((g) => {
+    const cm = parseCanvasMeta(g);
+    return groupExpandState[g.id] !== undefined
+      ? groupExpandState[g.id]
+      : cm?.collapsed_default === false;
+  });
+  const handleToggleAllGroups = () => {
+    const nextExpanded = !anyGroupExpanded;
+    const next: Record<string, boolean> = {};
+    for (const g of groupNodes) {
+      next[g.id] = nextExpanded;
+    }
+    setGroupExpandState(next);
+  };
+
   const staleCount = graph?.nodes.filter((n) => n.is_stale).length ?? 0;
 
   return (
@@ -480,6 +634,25 @@ export const ResearchGraphView: React.FC<ResearchGraphViewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {groupNodes.length > 0 && (
+            <button
+              type="button"
+              onClick={handleToggleAllGroups}
+              className="px-3 py-1 rounded-full bg-indigo-500/12 border border-indigo-400/35 text-[11px] text-indigo-200 hover:bg-indigo-500/20 inline-flex items-center gap-1"
+              title="批量展开或收拢大节点下的局部调用子图"
+            >
+              {anyGroupExpanded ? (
+                <>
+                  <FolderClosed className="w-3 h-3" /> 收拢大节点 ({groupNodes.length})
+                </>
+              ) : (
+                <>
+                  <FolderOpen className="w-3 h-3" /> 展开大节点 ({groupNodes.length})
+                </>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setConciseTree((v) => !v)}
@@ -567,12 +740,17 @@ export const ResearchGraphView: React.FC<ResearchGraphViewProps> = ({
 
         <EvidenceDrawer
           node={selectedNode}
+          allNodes={graph?.nodes ?? []}
           attachedTraces={selectedTraces}
           claimLock={activeClaimForSelected}
           teamActive={teamStatus.active}
+          groupExpandState={groupExpandState}
+          onToggleGroup={handleToggleGroup}
+          onSelectNode={(n) => setSelectedNode(n)}
           onClose={() => setSelectedNode(null)}
           onBranchClick={(n) => void handleBranch(n)}
           onReviseClick={(n) => void handleRevise(n, "rejected")}
+          onSendHint={(n, text, markStale) => void handleSendHint(n, text, markStale)}
         />
       </div>
 

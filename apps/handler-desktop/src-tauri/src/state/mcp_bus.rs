@@ -334,38 +334,56 @@ fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
             docker_extra_args: &[],
         },
         DiscoverSpec {
-            id: "rea-mcp",
-            name: "rea-mcp",
-            author: "REA Team",
-            direction: "自动化逆向",
-            connection_badge: "node / stdio",
-            dependency_badge: "需本地本体",
-            description: "自动化二进制逆向与函数反编译分析服务（需指定本机 REA 目录；调用时按角色裁剪工具避免撑爆上下文）。",
+            id: "ghidra-reva-mcp",
+            name: "ReVa (Ghidra 12)",
+            author: "CyberKaida",
+            direction: "Ghidra 反编译",
+            connection_badge: "python / stdio",
+            dependency_badge: "需 Ghidra 12",
+            description: "CyberKaida ReVa v7.3.2 无头 Ghidra 12 MCP 服务（86 项工具：反编译、XREF、符号/类型重命名、调用链与脚本分析）。",
             transport: "stdio",
-            command_or_url: "node",
-            args: &["dist/index.js"],
-            required_runtime: &["node"],
+            command_or_url: "mcp-reva",
+            args: &[],
+            required_runtime: &["mcp-reva"],
             requires_host_app: true,
-            download_url: "https://github.com/search?q=rea-mcp",
-            host_hint: "本地 REA 安装目录（含 rea.mjs 或 dist/index.js）",
+            download_url: "https://github.com/cyberkaida/reverse-engineering-assistant/releases",
+            host_hint: "本地 Ghidra 12+ 目录（需设置 GHIDRA_INSTALL_DIR，自动探测 F:\\ctf_tools\\reversing\\ghidra_*）",
             docker_image: None,
             docker_extra_args: &[],
         },
         DiscoverSpec {
             id: "re-mcp",
-            name: "re-mcp (IDA Pro / Ghidra)",
-            author: "RE-MCP Community",
-            direction: "二进制反编译",
+            name: "ida-pro-mcp (IDA Pro 9)",
+            author: "mrexodia",
+            direction: "IDA Pro 反编译",
             connection_badge: "python / stdio",
-            dependency_badge: "需本地本体",
-            description: "桥接本地 IDA Pro 9+ 或 Ghidra 12+ 反编译引擎，支持交叉引用、符号重命名与伪代码读取。",
+            dependency_badge: "需本地 IDA",
+            description: "mrexodia/ida-pro-mcp v1.4.0，桥接本地 IDA Pro 9.x（已启用 mcp-plugin.py，支持伪代码、汇编、交叉引用、符号重命名与调试控制）。",
             transport: "stdio",
-            command_or_url: "uvx",
-            args: &["ida-pro-mcp"],
-            required_runtime: &["uvx"],
+            command_or_url: "ida-pro-mcp",
+            args: &[],
+            required_runtime: &["ida-pro-mcp"],
             requires_host_app: true,
-            download_url: "https://github.com/NationalSecurityAgency/ghidra/releases",
-            host_hint: "本地 IDA Pro 9+ (idat/ida64/idalib) 或 Ghidra 12+",
+            download_url: "https://github.com/mrexodia/ida-pro-mcp",
+            host_hint: "本地 IDA Pro 9+（已开启 mcp-plugin.py，或手动指定 idalib Python）",
+            docker_image: None,
+            docker_extra_args: &[],
+        },
+        DiscoverSpec {
+            id: "x64dbg-mcp",
+            name: "x64dbg-mcp",
+            author: "duty1g",
+            direction: "Windows 动态调试",
+            connection_badge: "sse / http",
+            dependency_badge: "需本地 x64dbg",
+            description: "duty1g/x64dbg-mcp-server v1.9 原生插件（80 项调试工具：断点、单步、内存/寄存器、调用栈、PE/OEP/Trace，默认 127.0.0.1:9094/sse）。",
+            transport: "sse",
+            command_or_url: "http://127.0.0.1:9094/sse",
+            args: &[],
+            required_runtime: &[],
+            requires_host_app: true,
+            download_url: "https://github.com/duty1g/x64dbg-mcp-server/releases",
+            host_hint: "本地运行中的 x64dbg（x64 端口 9094 / x32 端口 9095，自动读取同目录 mcp_config.json AuthToken）",
             docker_image: None,
             docker_extra_args: &[],
         },
@@ -405,6 +423,30 @@ fn curated_12_mcp_specs() -> Vec<DiscoverSpec> {
             docker_image: None,
             docker_extra_args: &[],
         },
+        DiscoverSpec {
+            id: "pwndbg-mcp",
+            name: "pwndbg-mcp (GDB / Pwndbg)",
+            author: "luantq0",
+            direction: "ELF/Pwn 动态调试",
+            connection_badge: "wsl / stdio",
+            dependency_badge: "WSL GDB+pwndbg",
+            description: "luantq0/pwndbg-mcp（PTY 驱动 GDB+pwndbg，支持断点、attach、telescope、vmmap、heap、canary、cyclic 偏移实测与 gdb-multiarch）。",
+            transport: "stdio",
+            #[cfg(windows)]
+            command_or_url: "wsl.exe",
+            #[cfg(windows)]
+            args: &["-d", "kali-linux", "--", "/usr/local/bin/pwndbg-mcp"],
+            #[cfg(not(windows))]
+            command_or_url: "pwndbg-mcp",
+            #[cfg(not(windows))]
+            args: &[],
+            required_runtime: &[],
+            requires_host_app: false,
+            download_url: "https://github.com/luantq0/pwndbg-mcp",
+            host_hint: "WSL2 Kali / Linux GDB + pwndbg（/usr/local/bin/pwndbg-mcp）",
+            docker_image: None,
+            docker_extra_args: &[],
+        },
     ]
 }
 
@@ -416,6 +458,18 @@ fn detect_local_host_app_path(spec_id: &str) -> Option<String> {
             }
             None
         }
+        "pwndbg-mcp" => {
+            if cfg!(windows) {
+                if binary_in_path("wsl.exe") {
+                    return Some("wsl.exe (kali-linux:/usr/local/bin/pwndbg-mcp)".to_string());
+                }
+                return None;
+            }
+            if binary_in_path("pwndbg-mcp") || Path::new("/usr/local/bin/pwndbg-mcp").is_file() {
+                return Some("pwndbg-mcp (PATH)".to_string());
+            }
+            None
+        }
         "yakit-mcp" => {
             let addr: SocketAddr = "127.0.0.1:11432".parse().ok()?;
             if TcpStream::connect_timeout(&addr, Duration::from_millis(350)).is_ok() {
@@ -424,6 +478,15 @@ fn detect_local_host_app_path(spec_id: &str) -> Option<String> {
             None
         }
         "jadx-mcp" => {
+            for p in [
+                r"D:\Workspace\ctf\apk\jadx\bin\jadx.bat",
+                r"G:\apk-reverse\tools\jadx\bin\jadx.bat",
+                r"C:\Tools\jadx\bin\jadx.bat",
+            ] {
+                if Path::new(p).is_file() {
+                    return Some(p.to_string());
+                }
+            }
             for bin in ["jadx-mcp", "jadx", "jadx-gui"] {
                 if binary_in_path(bin) {
                     return Some(format!("{bin} (PATH)"));
@@ -444,13 +507,16 @@ fn detect_local_host_app_path(spec_id: &str) -> Option<String> {
                     return Some(ida_py.display().to_string());
                 }
             }
-            for bin in ["ida64", "ida", "idat", "ghidraRun"] {
+            for bin in ["ida64", "ida", "idat"] {
                 if binary_in_path(bin) {
                     return Some(format!("{bin} (PATH)"));
                 }
             }
             let win_candidates = [
+                r"F:\ctf_tools\reversing\IDA\ida.exe",
+                r"F:\ctf_tools\reversing\IDA\idat.exe",
                 r"C:\Program Files\IDA Professional 9.4\idat.exe",
+                r"C:\Program Files\IDA Professional 9.3\ida.exe",
                 r"C:\Program Files\IDA Professional 9.0\ida64.exe",
                 r"C:\Program Files\IDA Pro 9.0\ida64.exe",
                 r"C:\Program Files\IDA Pro 8.4\ida64.exe",
@@ -460,8 +526,15 @@ fn detect_local_host_app_path(spec_id: &str) -> Option<String> {
                     return Some(p.to_string());
                 }
             }
-            // Generic shallow scan under common security/tools roots (C:\, D:\, E:\) for IDA installations
-            for root in [r"C:\Tools", r"D:\Tools", r"D:\Security\Tools", r"E:\Tools"] {
+            // Generic shallow scan under common security/tools roots for IDA installations
+            for root in [
+                r"F:\ctf_tools\reversing",
+                r"F:\Tools",
+                r"C:\Tools",
+                r"D:\Tools",
+                r"D:\Security\Tools",
+                r"E:\Tools",
+            ] {
                 if let Ok(entries) = fs::read_dir(root) {
                     for ent in entries.flatten() {
                         let p = ent.path();
@@ -498,23 +571,60 @@ fn detect_local_host_app_path(spec_id: &str) -> Option<String> {
             }
             None
         }
-        "rea-mcp" => {
-            if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-                let desktop_rea = PathBuf::from(&home)
-                    .join("Desktop")
-                    .join("GitHub")
-                    .join("REA")
-                    .join("runtime-6.8.0")
-                    .join("node_modules")
-                    .join("rea-agents")
-                    .join("scripts")
-                    .join("rea.mjs");
-                if desktop_rea.is_file() {
-                    return Some(desktop_rea.display().to_string());
+        "ghidra-reva-mcp" => {
+            if let Ok(env_dir) = std::env::var("GHIDRA_INSTALL_DIR") {
+                let p = PathBuf::from(env_dir.trim());
+                if p.join("ghidraRun.bat").is_file() || p.join("ghidraRun").is_file() {
+                    return Some(p.display().to_string());
                 }
-                let cand = PathBuf::from(home).join("rea").join("dist").join("index.js");
-                if cand.is_file() {
-                    return Some(cand.display().to_string());
+            }
+            for root in [
+                r"F:\ctf_tools\reversing",
+                r"F:\Tools",
+                r"C:\Tools",
+                r"D:\Tools",
+                r"D:\Security\Tools",
+                r"E:\Tools",
+            ] {
+                if let Ok(entries) = fs::read_dir(root) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() && (p.join("ghidraRun.bat").is_file() || p.join("ghidraRun").is_file()) {
+                            return Some(p.display().to_string());
+                        }
+                    }
+                }
+            }
+            if binary_in_path("ghidraRun") {
+                return Some("ghidraRun (PATH)".to_string());
+            }
+            None
+        }
+        "x64dbg-mcp" => {
+            if let Ok(addr) = "127.0.0.1:9094".parse::<SocketAddr>() {
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(350)).is_ok() {
+                    return Some("http://127.0.0.1:9094/sse".to_string());
+                }
+            }
+            for p in [
+                r"F:\ctf_tools\reversing\x64dbg\release\x64\x64dbg.exe",
+                r"F:\ctf_tools\reversing\x64dbg\release\x32\x32dbg.exe",
+            ] {
+                if Path::new(p).is_file() {
+                    return Some(p.to_string());
+                }
+            }
+            for root in [
+                r"F:\ctf_tools\reversing",
+                r"F:\Tools",
+                r"C:\Tools",
+                r"D:\Tools",
+                r"D:\Security\Tools",
+                r"E:\Tools",
+            ] {
+                let p = Path::new(root).join("x64dbg").join("release").join("x64").join("x64dbg.exe");
+                if p.is_file() {
+                    return Some(p.display().to_string());
                 }
             }
             None
@@ -545,11 +655,131 @@ impl DesktopMcpRouterDelegate {
     }
 }
 
+fn resolve_mcp_runtime_env(srv: &McpServerV2Record) -> BTreeMap<String, String> {
+    let mut env = srv.env.clone();
+    if srv.id.eq_ignore_ascii_case("ghidra-reva-mcp") && !env.contains_key("GHIDRA_INSTALL_DIR") {
+        let candidate = srv
+            .host_app_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(ToString::to_string)
+            .or_else(|| {
+                detect_local_host_app_path("ghidra-reva-mcp")
+                    .filter(|p| Path::new(p).is_dir())
+            })
+            .or_else(|| std::env::var("GHIDRA_INSTALL_DIR").ok());
+        if let Some(dir) = candidate {
+            if !dir.trim().is_empty() {
+                env.insert("GHIDRA_INSTALL_DIR".to_string(), dir);
+            }
+        }
+    }
+    env
+}
+
+fn resolve_mcp_runtime_headers(srv: &McpServerV2Record) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    if !srv.id.eq_ignore_ascii_case("x64dbg-mcp") {
+        return headers;
+    }
+    let mut cfg_paths: Vec<PathBuf> = Vec::new();
+    if let Some(ref hp) = srv.host_app_path {
+        let p = Path::new(hp.trim());
+        if p.is_file() {
+            if let Some(dir) = p.parent() {
+                cfg_paths.push(dir.join("mcp_config.json"));
+            }
+        } else if p.is_dir() {
+            cfg_paths.push(p.join("mcp_config.json"));
+        }
+    }
+    let prefer_x32 = srv.command_or_url.contains(":9095");
+    if prefer_x32 {
+        cfg_paths.push(PathBuf::from(r"F:\ctf_tools\reversing\x64dbg\release\x32\mcp_config.json"));
+        cfg_paths.push(PathBuf::from(r"F:\ctf_tools\reversing\x64dbg\release\x64\mcp_config.json"));
+    } else {
+        cfg_paths.push(PathBuf::from(r"F:\ctf_tools\reversing\x64dbg\release\x64\mcp_config.json"));
+        cfg_paths.push(PathBuf::from(r"F:\ctf_tools\reversing\x64dbg\release\x32\mcp_config.json"));
+    }
+    for cfg_path in cfg_paths {
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let tok = val
+            .get("AuthToken")
+            .or_else(|| val.get("auth_token"))
+            .or_else(|| val.get("token"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(token) = tok {
+            headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+            break;
+        }
+    }
+    headers
+}
+
 fn is_mcp_tool_readonly_safe(server_id: &str, tool_name: &str) -> bool {
     let low = tool_name.to_ascii_lowercase();
     let srv = server_id.to_ascii_lowercase();
     if matches!(srv.as_str(), "cve" | "kb" | "osint-mcp-server" | "cyberchef-mcp") {
         return !low.contains("write") && !low.contains("delete") && !low.contains("update");
+    }
+    if srv == "pwndbg-mcp" {
+        return matches!(
+            low.as_str(),
+            "pwndbg_status"
+                | "breakpoint_list"
+                | "inspect_registers"
+                | "inspect_memory"
+                | "inspect_expression"
+                | "telescope"
+                | "context"
+                | "backtrace"
+                | "vmmap"
+                | "canary"
+                | "checksec"
+                | "disassemble"
+                | "search_memory"
+                | "got_plt"
+                | "cyclic_gen"
+                | "cyclic_find"
+                | "read_from_process"
+                | "info_address"
+                | "info_symbol"
+        );
+    }
+    let is_mutating = low.contains("write")
+        || low.contains("rename")
+        || low.contains("patch")
+        || low.contains("delete")
+        || low.contains("remove")
+        || low.contains("set_")
+        || low.contains("create")
+        || low.contains("eval")
+        || low.contains("exec")
+        || low.contains("step")
+        || low.contains("breakpoint")
+        || low.contains("assemble")
+        || low.contains("allocate")
+        || low.contains("hard_reset")
+        || low.contains("load_")
+        || low.contains("debug_")
+        || low.contains("send_")
+        || low.contains("interrupt")
+        || low.contains("attach")
+        || low.contains("detach")
+        || low.contains("watchpoint")
+        || low.contains("snapshot")
+        || low == "run"
+        || low.starts_with("run_");
+    if is_mutating {
+        return false;
     }
     matches!(
         low.as_str(),
@@ -571,6 +801,19 @@ fn is_mcp_tool_readonly_safe(server_id: &str, tool_name: &str) -> bool {
         || low.contains("audit")
         || low.contains("triage")
         || low.contains("enrich")
+        || low.contains("decompile")
+        || low.contains("disasm")
+        || low.contains("disassemble")
+        || low.contains("xref")
+        || low.contains("callgraph")
+        || low.contains("strings")
+        || low.contains("imports")
+        || low.contains("exports")
+        || low.contains("functions")
+        || low.contains("symbols")
+        || low.contains("registers")
+        || low.starts_with("get_")
+        || low.starts_with("get-")
 }
 
 fn tool_matches_mcp_profile(profile: &str, server_id: &str, tool_name: &str) -> bool {
@@ -593,7 +836,7 @@ fn tool_matches_mcp_profile(profile: &str, server_id: &str, tool_name: &str) -> 
                 && (t.contains("navigate") || t.contains("snapshot") || t.contains("evaluate") || t.contains("click")))
                 || (sid.contains("yakit") && (t.contains("http") || t.contains("mitm") || t.contains("fuzz") || t.contains("scan")))
         }
-        "re" => {
+        "re" | "pwn" => {
             matches!(
                 t.as_str(),
                 "kali_binary_triage"
@@ -603,7 +846,15 @@ fn tool_matches_mcp_profile(profile: &str, server_id: &str, tool_name: &str) -> 
                     | "kb_search"
             ) || sid.contains("jadx")
                 || sid == "re-mcp"
-                || sid == "rea-mcp"
+                || sid == "ghidra-reva-mcp"
+                || sid == "x64dbg-mcp"
+                || sid == "pwndbg-mcp"
+                || sid.contains("ida")
+                || sid.contains("ghidra")
+                || sid.contains("reva")
+                || sid.contains("x64dbg")
+                || sid.contains("pwndbg")
+                || sid.contains("gdb")
                 || t.starts_with("jadx_")
         }
         "ai_sec" | "aisec" => {
@@ -881,8 +1132,8 @@ impl McpRouterDelegate for DesktopMcpRouterDelegate {
                             } else {
                                 None
                             },
-                            env: srv.env.clone(),
-                            headers: BTreeMap::new(),
+                            env: resolve_mcp_runtime_env(&srv),
+                            headers: resolve_mcp_runtime_headers(&srv),
                             offline_safe: true,
                         };
                         let mode = lock_or_recover(&self.state.config).runtime.mode;
@@ -1812,6 +2063,7 @@ impl DesktopState {
         let mut args: Vec<String> = spec.args.iter().map(|s| (*s).to_string()).collect();
         let mut transport = spec.transport.to_string();
         let mut runtime_mode = "native".to_string();
+        let mut env_map = BTreeMap::new();
 
         if req.use_docker_variant {
             if let Some(image) = spec.docker_image {
@@ -1827,28 +2079,8 @@ impl DesktopState {
         } else if let Some(ref custom_path) = req.host_app_path {
             let trimmed = custom_path.trim();
             if !trimmed.is_empty() {
-                if spec.id == "rea-mcp" {
-                    let p = Path::new(trimmed);
-                    let entry = if p.is_dir() {
-                        let mjs = p
-                            .join("runtime-6.8.0")
-                            .join("node_modules")
-                            .join("rea-agents")
-                            .join("scripts")
-                            .join("rea.mjs");
-                        if mjs.is_file() {
-                            mjs
-                        } else {
-                            p.join("dist").join("index.js")
-                        }
-                    } else {
-                        p.to_path_buf()
-                    };
-                    args = if entry.extension().and_then(|e| e.to_str()) == Some("mjs") {
-                        vec![entry.display().to_string(), "--mcp".to_string()]
-                    } else {
-                        vec![entry.display().to_string()]
-                    };
+                if spec.id == "ghidra-reva-mcp" {
+                    env_map.insert("GHIDRA_INSTALL_DIR".to_string(), trimmed.to_string());
                 } else if spec.id == "re-mcp" && trimmed.to_ascii_lowercase().ends_with("python.exe") {
                     command_or_url = trimmed.to_string();
                     args = vec![
@@ -1860,6 +2092,13 @@ impl DesktopState {
                     ];
                 } else if matches!(spec.id, "trivy-mcp" | "jadx-mcp") {
                     command_or_url = trimmed.to_string();
+                }
+            }
+        }
+        if spec.id == "ghidra-reva-mcp" && !env_map.contains_key("GHIDRA_INSTALL_DIR") {
+            if let Some(detected) = detect_local_host_app_path("ghidra-reva-mcp") {
+                if Path::new(&detected).is_dir() {
+                    env_map.insert("GHIDRA_INSTALL_DIR".to_string(), detected);
                 }
             }
         }
@@ -1878,7 +2117,7 @@ impl DesktopState {
             transport: transport.clone(),
             command_or_url: command_or_url.clone(),
             args: args.clone(),
-            env: BTreeMap::new(),
+            env: env_map.clone(),
             enabled,
             host_app_path: req.host_app_path.clone(),
             allowed_agents: vec!["*".to_string()],
@@ -1886,7 +2125,7 @@ impl DesktopState {
             last_tool_count: 0,
             last_tools: Vec::new(),
             notes: spec.description.to_string(),
-            startup_timeout_secs: 60,
+            startup_timeout_secs: if spec.id == "ghidra-reva-mcp" { 120 } else { 60 },
             docker_image: spec.docker_image.map(ToString::to_string),
             runtime_mode,
             updated_at: Utc::now().timestamp(),
@@ -1911,8 +2150,8 @@ impl DesktopState {
                 } else {
                     None
                 },
-                env: BTreeMap::new(),
-                headers: BTreeMap::new(),
+                env: env_map.into_iter().collect(),
+                headers: resolve_mcp_runtime_headers(&rec),
                 offline_safe: !matches!(spec.id, "osint-mcp-server" | "cloud-audit-mcp"),
             };
             let _ = self.upsert_mcp_server(cfg_entry);
@@ -1998,8 +2237,8 @@ impl DesktopState {
             } else {
                 None
             },
-            env: srv.env.clone(),
-            headers: BTreeMap::new(),
+            env: resolve_mcp_runtime_env(&srv),
+            headers: resolve_mcp_runtime_headers(&srv),
             offline_safe: true,
         };
         let mode = lock_or_recover(&self.config).runtime.mode;
@@ -2009,7 +2248,7 @@ impl DesktopState {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf);
 
-        let timeout_secs = (srv.startup_timeout_secs.clamp(5, 300) as u64).min(30);
+        let timeout_secs = (srv.startup_timeout_secs.clamp(5, 300) as u64).min(60);
         match McpHub::connect_from_configs(std::slice::from_ref(&cfg), mode, timeout_secs, wd.as_deref()).await {
             Ok(hub) => {
                 let tools: Vec<String> = hub
@@ -2066,5 +2305,37 @@ impl DesktopState {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curated_re_discover_specs_and_profile_routing() {
+        let specs = curated_12_mcp_specs();
+        for id in ["re-mcp", "ghidra-reva-mcp", "x64dbg-mcp", "jadx-mcp", "pwndbg-mcp"] {
+            assert!(specs.iter().any(|s| s.id == id), "missing {id}");
+        }
+        assert!(tool_matches_mcp_profile("re", "re-mcp", "decompile_function"));
+        assert!(tool_matches_mcp_profile("re", "ghidra-reva-mcp", "get-decompilation"));
+        assert!(tool_matches_mcp_profile("re", "x64dbg-mcp", "GetAllRegisters"));
+        assert!(tool_matches_mcp_profile("re", "jadx-mcp", "jadx_search"));
+        assert!(tool_matches_mcp_profile("re", "pwndbg-mcp", "telescope"));
+        assert!(tool_matches_mcp_profile("pwn", "pwndbg-mcp", "vmmap"));
+
+        assert!(is_mcp_tool_readonly_safe("re-mcp", "decompile_function"));
+        assert!(is_mcp_tool_readonly_safe("ghidra-reva-mcp", "get-functions"));
+        assert!(is_mcp_tool_readonly_safe("x64dbg-mcp", "GetAllRegisters"));
+        assert!(is_mcp_tool_readonly_safe("pwndbg-mcp", "telescope"));
+        assert!(is_mcp_tool_readonly_safe("pwndbg-mcp", "breakpoint_list"));
+        assert!(!is_mcp_tool_readonly_safe("pwndbg-mcp", "debug_run"));
+        assert!(!is_mcp_tool_readonly_safe("pwndbg-mcp", "attach"));
+        assert!(!is_mcp_tool_readonly_safe("pwndbg-mcp", "execute_command"));
+        assert!(!is_mcp_tool_readonly_safe("pwndbg-mcp", "write_memory"));
+        assert!(!is_mcp_tool_readonly_safe("re-mcp", "rename_function"));
+        assert!(!is_mcp_tool_readonly_safe("x64dbg-mcp", "SetBreakpoint"));
+        assert!(!is_mcp_tool_readonly_safe("x64dbg-mcp", "WriteMemToAddress"));
     }
 }

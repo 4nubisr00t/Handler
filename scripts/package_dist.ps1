@@ -67,6 +67,9 @@ Get-ChildItem (Join-Path $RepoRoot "skills") | Where-Object { $_.Name -ne "cyber
 if (Test-Path (Join-Path $RepoRoot "weapons")) {
     Copy-Item -Recurse (Join-Path $RepoRoot "weapons") (Join-Path $StageDir "weapons")
 }
+if (Test-Path (Join-Path $RepoRoot "kb")) {
+    Copy-Item -Recurse (Join-Path $RepoRoot "kb") (Join-Path $StageDir "kb_seed")
+}
 
 @"
 Handler v0.5 Standalone Bundle (Windows)

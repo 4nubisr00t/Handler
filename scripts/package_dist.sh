@@ -43,6 +43,9 @@ done
 if [ -d "${REPO_ROOT}/weapons" ]; then
   cp -r "${REPO_ROOT}/weapons" "${STAGE_DIR}/weapons"
 fi
+if [ -d "${REPO_ROOT}/kb" ]; then
+  cp -r "${REPO_ROOT}/kb" "${STAGE_DIR}/kb_seed"
+fi
 
 cat > "${STAGE_DIR}/README.txt" <<'EOF'
 Handler v0.5 Standalone Bundle (Linux / WSL2)

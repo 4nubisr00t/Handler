@@ -728,6 +728,64 @@ pub(crate) fn openai_tools_schema() -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "canvas_upsert_node",
+                "description": "Create or update a free-form reasoning node on the shared Research Graph canvas (supports local call graphs, dual symbol names, dual-track pseudocode/cleaned/asm code, and extracted data).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "node_id": { "type": "string", "description": "Optional existing node_id to update in place." },
+                        "title": { "type": "string", "description": "Short readable card headline." },
+                        "summary": { "type": "string", "description": "Concise human-readable takeaway or observation." },
+                        "kind": { "type": "string", "enum": ["entity", "data", "analysis", "group", "finding", "capability"] },
+                        "parent_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional parent node IDs to connect from." },
+                        "edge_label": { "type": "string", "description": "Semantic edge label (e.g. 'calls', 'extracts', 'decrypts', 'leads_to', 'verifies', 'refutes')." },
+                        "group_id": { "type": "string", "description": "Optional macro group node ID this node belongs to." },
+                        "original_name": { "type": "string", "description": "Original symbol name (e.g. sub_4015A0)." },
+                        "semantic_name": { "type": "string", "description": "Human-meaningful semantic name (e.g. rc4_crypt)." },
+                        "address": { "type": "string", "description": "Address or location anchor (e.g. 0x4015a0)." },
+                        "raw_pseudocode": { "type": "string", "description": "Verbatim decompiler pseudocode for verification." },
+                        "cleaned_code": { "type": "string", "description": "Annotated/cleaned readable code for fast human review." },
+                        "raw_asm": { "type": "string", "description": "Relevant disassembly snippet when needed." },
+                        "extracted_data": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": { "type": "string" },
+                                    "value": { "type": "string" },
+                                    "note": { "type": "string" }
+                                },
+                                "required": ["label", "value"]
+                            }
+                        },
+                        "evidence_path": { "type": "string", "description": "Optional workspace evidence artifact path." }
+                    },
+                    "required": ["title", "summary"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "canvas_group_nodes",
+                "description": "Converge a cluster of related canvas nodes (e.g. local call subgraph + extracted constants) into one collapsible macro group node.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "group_id": { "type": "string", "description": "Optional existing group node_id to update." },
+                        "title": { "type": "string", "description": "Macro group headline." },
+                        "summary": { "type": "string", "description": "Plain-language summary of what this logical cluster does." },
+                        "member_ids": { "type": "array", "items": { "type": "string" }, "description": "Child node IDs to fold into this macro group." },
+                        "parent_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional upstream parent node IDs for the macro group." },
+                        "collapsed_default": { "type": "boolean", "description": "Whether to show collapsed by default (default true)." }
+                    },
+                    "required": ["title", "summary", "member_ids"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "Read",
                 "description": "Read a file inside the workspace or host path with line numbers (preferred over shell cat/head/tail).",
                 "parameters": {
@@ -1476,6 +1534,63 @@ pub(crate) fn truncate_preview(text: &str, max_chars: usize) -> String {
         let mut s: String = trimmed.chars().take(max_chars).collect();
         s.push_str("\n...(truncated)");
         s
+    }
+}
+
+fn cap_canvas_blob(raw: &str, max_bytes: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n...(truncated)", &trimmed[..end])
+}
+
+fn merge_canvas_meta_json(existing_meta_json: Option<&str>, patch: serde_json::Map<String, Value>) -> String {
+    let mut root_obj = existing_meta_json
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut canvas_obj = root_obj
+        .get("canvas_meta")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    for (k, v) in patch {
+        if k == "edge_labels" {
+            if let Some(new_labels) = v.as_object() {
+                let mut merged_labels = canvas_obj
+                    .get("edge_labels")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (ek, ev) in new_labels {
+                    merged_labels.insert(ek.clone(), ev.clone());
+                }
+                canvas_obj.insert("edge_labels".to_string(), Value::Object(merged_labels));
+                continue;
+            }
+        }
+        canvas_obj.insert(k, v);
+    }
+
+    root_obj.insert("canvas_meta".to_string(), Value::Object(canvas_obj));
+    serde_json::to_string(&Value::Object(root_obj)).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn map_canvas_edge_relation(label: &str) -> handler_core::EdgeRelation {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "verifies" | "confirms" | "verified_by" => handler_core::EdgeRelation::Verifies,
+        "unlocks" => handler_core::EdgeRelation::Unlocks,
+        "extracts" | "produces" | "outputs" => handler_core::EdgeRelation::Produces,
+        "tests" | "probes" => handler_core::EdgeRelation::Tests,
+        "requires" | "depends_on" => handler_core::EdgeRelation::Requires,
+        "branches_to" | "refutes" | "pivots" => handler_core::EdgeRelation::BranchesTo,
+        _ => handler_core::EdgeRelation::Derives,
     }
 }
 
@@ -6054,6 +6169,409 @@ where
                             elapsed_ms: Some(1),
                         };
                         (format!("WP milestone node `{new_id}` recorded."), item)
+                    }
+                    "canvas_upsert_node" => {
+                        let node_id_opt = args_val
+                            .get("node_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let title_raw = args_val
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or("分析节点")
+                            .trim();
+                        let summary_raw = args_val
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        let kind_raw = args_val
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("analysis")
+                            .trim()
+                            .to_ascii_lowercase();
+                        let edge_label_opt = args_val
+                            .get("edge_label")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let mut parent_ids: Vec<String> = args_val
+                            .get("parent_ids")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let mut patch = serde_json::Map::new();
+                        patch.insert("kind".to_string(), json!(kind_raw));
+                        for key in ["group_id", "original_name", "semantic_name", "address"] {
+                            if let Some(val) = args_val
+                                .get(key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                patch.insert(key.to_string(), json!(val));
+                            }
+                        }
+                        for code_key in ["raw_pseudocode", "cleaned_code", "raw_asm"] {
+                            if let Some(val) = args_val
+                                .get(code_key)
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                patch.insert(code_key.to_string(), json!(cap_canvas_blob(val, 24 * 1024)));
+                            }
+                        }
+                        if let Some(data_arr) = args_val.get("extracted_data").and_then(Value::as_array) {
+                            let cleaned: Vec<Value> = data_arr
+                                .iter()
+                                .filter_map(|it| {
+                                    let lbl = it.get("label").and_then(Value::as_str)?.trim();
+                                    let val = it.get("value").and_then(Value::as_str)?.trim();
+                                    if lbl.is_empty() && val.is_empty() {
+                                        return None;
+                                    }
+                                    let mut obj = json!({ "label": lbl, "value": val });
+                                    if let Some(note) = it.get("note").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                                        obj["note"] = json!(note);
+                                    }
+                                    Some(obj)
+                                })
+                                .collect();
+                            if !cleaned.is_empty() {
+                                patch.insert("extracted_data".to_string(), Value::Array(cleaned));
+                            }
+                        }
+
+                        let ev_path = args_val
+                            .get("evidence_path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|p| {
+                                resolve_workspace_file_path(ws, p, &cfg.shell.wsl_distro)
+                                    .display()
+                                    .to_string()
+                            });
+
+                        let ntype = match kind_raw.as_str() {
+                            "entity" | "surface" => NodeType::Surface,
+                            "data" | "evidence" => NodeType::Evidence,
+                            "group" | "macro" => NodeType::MicroTask,
+                            "finding" => NodeType::Finding,
+                            "capability" => NodeType::Capability,
+                            _ => NodeType::Hypothesis,
+                        };
+                        let rel = edge_label_opt
+                            .as_deref()
+                            .map(map_canvas_edge_relation)
+                            .unwrap_or(handler_core::EdgeRelation::Derives);
+
+                        let title_clean = truncate_preview(title_raw, 96);
+                        let summary_clean = truncate_preview(summary_raw, 600);
+
+                        let final_id = {
+                            let g = store.lock().await;
+                            if let Some(ref existing_id) = node_id_opt {
+                                if let Ok(existing) = g.get_node(existing_id) {
+                                    if let Some(ref lbl) = edge_label_opt {
+                                        let mut emap = serde_json::Map::new();
+                                        let targets = if parent_ids.is_empty() {
+                                            existing.parent_node_ids.clone()
+                                        } else {
+                                            parent_ids.clone()
+                                        };
+                                        for pid in targets {
+                                            emap.insert(pid, json!(lbl));
+                                        }
+                                        if !emap.is_empty() {
+                                            patch.insert("edge_labels".to_string(), Value::Object(emap));
+                                        }
+                                    }
+                                    let merged_meta = merge_canvas_meta_json(
+                                        existing.metadata_json.as_deref(),
+                                        patch,
+                                    );
+                                    let mut merged_parents = existing.parent_node_ids.clone();
+                                    let mut newly_added_parents = Vec::new();
+                                    for pid in parent_ids {
+                                        if pid != *existing_id && !merged_parents.contains(&pid) {
+                                            merged_parents.push(pid.clone());
+                                            newly_added_parents.push(pid);
+                                        }
+                                    }
+                                    let _ = g.update_node_content(
+                                        existing_id,
+                                        Some(&title_clean),
+                                        Some(&summary_clean),
+                                        Some(&merged_meta),
+                                        Some(&merged_parents),
+                                    );
+                                    for pid in newly_added_parents {
+                                        let _ = g.insert_edge(&GraphEdge::new(run_id, &pid, existing_id, rel));
+                                    }
+                                    existing_id.clone()
+                                } else {
+                                    if parent_ids.is_empty() {
+                                        parent_ids.push(if milestone_id.is_empty() {
+                                            root_milestone_id.clone()
+                                        } else {
+                                            milestone_id.clone()
+                                        });
+                                    }
+                                    if let Some(ref lbl) = edge_label_opt {
+                                        let mut emap = serde_json::Map::new();
+                                        for pid in &parent_ids {
+                                            emap.insert(pid.clone(), json!(lbl));
+                                        }
+                                        patch.insert("edge_labels".to_string(), Value::Object(emap));
+                                    }
+                                    let merged_meta = merge_canvas_meta_json(None, patch);
+                                    let mut node = GraphNode::new(run_id, ntype, title_clean.clone(), summary_clean.clone())
+                                        .with_id(existing_id.clone())
+                                        .with_parent_nodes(parent_ids.clone());
+                                    node.metadata_json = Some(merged_meta);
+                                    if let Some(ref ep) = ev_path {
+                                        node = node.with_evidence_path(ep.clone());
+                                    }
+                                    let _ = g.insert_node(&node);
+                                    for pid in &parent_ids {
+                                        let _ = g.insert_edge(&GraphEdge::new(run_id, pid, existing_id, rel));
+                                    }
+                                    existing_id.clone()
+                                }
+                            } else {
+                                if parent_ids.is_empty() {
+                                    parent_ids.push(if milestone_id.is_empty() {
+                                        root_milestone_id.clone()
+                                    } else {
+                                        milestone_id.clone()
+                                    });
+                                }
+                                if let Some(ref lbl) = edge_label_opt {
+                                    let mut emap = serde_json::Map::new();
+                                    for pid in &parent_ids {
+                                        emap.insert(pid.clone(), json!(lbl));
+                                    }
+                                    patch.insert("edge_labels".to_string(), Value::Object(emap));
+                                }
+                                let merged_meta = merge_canvas_meta_json(None, patch);
+                                let mut node = GraphNode::new(run_id, ntype, title_clean.clone(), summary_clean.clone())
+                                    .with_parent_nodes(parent_ids.clone());
+                                node.metadata_json = Some(merged_meta);
+                                if let Some(ref ep) = ev_path {
+                                    node = node.with_evidence_path(ep.clone());
+                                }
+                                let new_id = node.id.clone();
+                                let _ = g.insert_node(&node);
+                                for pid in &parent_ids {
+                                    let _ = g.insert_edge(&GraphEdge::new(run_id, pid, &new_id, rel));
+                                }
+                                new_id
+                            }
+                        };
+
+                        prev_milestone_id = Some(milestone_id.clone());
+                        milestone_id = final_id.clone();
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "plan".to_string(),
+                            title: format!("[画布/{kind_raw}] {}", truncate_preview(&title_clean, 56)),
+                            detail: truncate_preview(&summary_clean, 140),
+                            status: Some("done".to_string()),
+                            output_preview: Some(summary_clean.clone()),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: ev_path,
+                            elapsed_ms: Some(1),
+                        };
+                        (format!("Canvas node `{final_id}` saved."), item)
+                    }
+                    "canvas_group_nodes" => {
+                        let group_id_opt = args_val
+                            .get("group_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let title_clean = truncate_preview(
+                            args_val.get("title").and_then(Value::as_str).unwrap_or("逻辑大节点"),
+                            96,
+                        );
+                        let summary_clean = truncate_preview(
+                            args_val.get("summary").and_then(Value::as_str).unwrap_or(""),
+                            600,
+                        );
+                        let member_ids: Vec<String> = args_val
+                            .get("member_ids")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut parent_ids: Vec<String> = args_val
+                            .get("parent_ids")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let collapsed_default = args_val
+                            .get("collapsed_default")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+
+                        let (group_id, linked_count) = {
+                            let g = store.lock().await;
+                            let member_set: std::collections::HashSet<String> =
+                                member_ids.iter().cloned().collect();
+                            if parent_ids.is_empty() {
+                                for mid in &member_ids {
+                                    if let Ok(mnode) = g.get_node(mid) {
+                                        for pid in &mnode.parent_node_ids {
+                                            if !member_set.contains(pid) && !parent_ids.contains(pid) {
+                                                parent_ids.push(pid.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                                if parent_ids.is_empty() {
+                                    parent_ids.push(root_milestone_id.clone());
+                                }
+                            }
+
+                            let mut group_patch = serde_json::Map::new();
+                            group_patch.insert("kind".to_string(), json!("group"));
+                            group_patch.insert("member_ids".to_string(), json!(member_ids));
+                            group_patch.insert("collapsed_default".to_string(), json!(collapsed_default));
+
+                            let gid = if let Some(ref existing_gid) = group_id_opt {
+                                if let Ok(existing) = g.get_node(existing_gid) {
+                                    let merged_meta = merge_canvas_meta_json(
+                                        existing.metadata_json.as_deref(),
+                                        group_patch,
+                                    );
+                                    let _ = g.update_node_content(
+                                        existing_gid,
+                                        Some(&title_clean),
+                                        Some(&summary_clean),
+                                        Some(&merged_meta),
+                                        Some(&parent_ids),
+                                    );
+                                    existing_gid.clone()
+                                } else {
+                                    let merged_meta = merge_canvas_meta_json(None, group_patch);
+                                    let mut node = GraphNode::new(
+                                        run_id,
+                                        NodeType::MicroTask,
+                                        title_clean.clone(),
+                                        summary_clean.clone(),
+                                    )
+                                    .with_id(existing_gid.clone())
+                                    .with_parent_nodes(parent_ids.clone());
+                                    node.metadata_json = Some(merged_meta);
+                                    let _ = g.insert_node(&node);
+                                    for pid in &parent_ids {
+                                        let _ = g.insert_edge(&GraphEdge::new(
+                                            run_id,
+                                            pid,
+                                            existing_gid,
+                                            handler_core::EdgeRelation::Derives,
+                                        ));
+                                    }
+                                    existing_gid.clone()
+                                }
+                            } else {
+                                let merged_meta = merge_canvas_meta_json(None, group_patch);
+                                let mut node = GraphNode::new(
+                                    run_id,
+                                    NodeType::MicroTask,
+                                    title_clean.clone(),
+                                    summary_clean.clone(),
+                                )
+                                .with_parent_nodes(parent_ids.clone());
+                                node.metadata_json = Some(merged_meta);
+                                let new_gid = node.id.clone();
+                                let _ = g.insert_node(&node);
+                                for pid in &parent_ids {
+                                    let _ = g.insert_edge(&GraphEdge::new(
+                                        run_id,
+                                        pid,
+                                        &new_gid,
+                                        handler_core::EdgeRelation::Derives,
+                                    ));
+                                }
+                                new_gid
+                            };
+
+                            let mut count = 0usize;
+                            for mid in &member_ids {
+                                if mid == &gid {
+                                    continue;
+                                }
+                                if let Ok(mnode) = g.get_node(mid) {
+                                    let mut mpatch = serde_json::Map::new();
+                                    mpatch.insert("group_id".to_string(), json!(gid.clone()));
+                                    let merged_member_meta = merge_canvas_meta_json(
+                                        mnode.metadata_json.as_deref(),
+                                        mpatch,
+                                    );
+                                    if g.update_node_content(
+                                        mid,
+                                        None,
+                                        None,
+                                        Some(&merged_member_meta),
+                                        None,
+                                    )
+                                    .is_ok()
+                                    {
+                                        count += 1;
+                                    }
+                                }
+                            }
+                            (gid, count)
+                        };
+
+                        prev_milestone_id = Some(milestone_id.clone());
+                        milestone_id = group_id.clone();
+                        let item = StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "plan".to_string(),
+                            title: format!("[画布/大节点] {}", truncate_preview(&title_clean, 56)),
+                            detail: format!("已收敛 {linked_count} 个子节点 · {}", truncate_preview(&summary_clean, 100)),
+                            status: Some("done".to_string()),
+                            output_preview: Some(summary_clean.clone()),
+                            exit_code: Some(0),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(1),
+                        };
+                        (
+                            format!("Converged {linked_count} nodes into macro group node `{group_id}`."),
+                            item,
+                        )
                     }
                     "report_capability" => {
                         let kind_str = args_val.get("kind").and_then(Value::as_str).unwrap_or("endpoint");

@@ -1,7 +1,7 @@
 {
-  "version": "0.6.4",
+  "version": "0.6.5",
   "license": "Apache-2.0",
-  "count": 48,
+  "count": 72,
   "skills": [
     {
       "slug": "sqli-boolean-time-gate",
@@ -1557,6 +1557,1039 @@
       "examples": [
         "使用 /multi-agent-handoff-composer 汇总本轮各子智能体结论，生成精炼交接检查点与下一步建议",
         "按照「跨专家子智能体交接包与证据收敛」整理当前会话的已确认证据路径与排除项"
+      ]
+    },
+    {
+      "slug": "re-android-apk-jni",
+      "name": "Android APK / DEX / JNI 逆向与 Web SRC 衔接",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "unzip",
+        "keytool"
+      ],
+      "triggers": [
+        "apk",
+        "dex",
+        "jni",
+        "android",
+        "frida",
+        "register_natives",
+        "加固",
+        "签名",
+        "src"
+      ],
+      "description": "APK 先当 zip 分诊（dex 数 / abi / 壳指纹三路交叉），jadx 定位签名拼接点；签名落在 native 就从 JNI_OnLoad→RegisterNatives 抓表，用 Frida 在 Java 与 Native 两侧打出同一组明文入参，两侧对不上，还原出的算法就是自洽的错。",
+      "path": "builtin/re-android-apk-jni/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "app.apk 跑 helper.py scan --json：dex=2、abi=2、libjiagu.so + com/stub/StubApp 双命中 360，先 dump dex 再让 jadx-mcp 读 @POST 路径",
+        "签名在 libnative-lib.so 的动态注册表：JNI_OnLoad 的 x2 抓到 5 项 JNINativeMethod，Frida 双层 hook 打出 sign(String,long) 入参与 32 位 hex 返回，Python 复算逐字节一致"
+      ]
+    },
+    {
+      "slug": "re-crypto-algo-recovery",
+      "name": "魔改加密与校验算法还原",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "objdump"
+      ],
+      "triggers": [
+        "crypto",
+        "tea",
+        "xtea",
+        "xxtea",
+        "rc4",
+        "aes",
+        "sm4",
+        "base64",
+        "crc",
+        "sbox",
+        "encrypt",
+        "decrypt",
+        "z3",
+        "加密",
+        "验签"
+      ],
+      "description": "先靠常量指纹判定算法族与魔改点（S-Box/Delta/FK/码表/CRC 表），再断点抓真实轮密钥与明密文做差分，最后用 Python/Z3 逆推并把解出的输入回灌原程序确定性验真。",
+      "path": "builtin/re-crypto-algo-recovery/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 ./chall 先 helper.py scan 定位 AES S-Box 与 TEA delta，再断点抓轮密钥，用 cipher 验算后写 Z3 逆推",
+        "对 x.exe 用 x64dbg-mcp 在 S-Box 地址下读断点，采样 (索引,值) 判断是否被换表"
+      ]
+    },
+    {
+      "slug": "re-dotnet-unity-game",
+      "name": ".NET/C#、Unity Mono/IL2CPP 与游戏客户端内存逆向",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "objdump"
+      ],
+      "triggers": [
+        "dotnet",
+        "il2cpp",
+        "unity",
+        "mono",
+        "assembly-csharp",
+        "il2cppdumper",
+        "game",
+        "内存",
+        "pointer"
+      ],
+      "description": "先用 DD[14]/GameAssembly/global-metadata magic 三分法把运行时钉死，再把 Il2CppDumper 的 script.json 按 imagebase delta 平移回灌成函数名，最后用动态指针链静态化 + 硬件写断点把金币写入点落成 module+RVA 并 patch；判型错一格，后面全是幻觉。",
+      "path": "builtin/re-dotnet-unity-game/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 IL2CPP 手游目录跑 helper.py detect --json 判出 unity-il2cpp/il2cpp_version=29，Il2CppDumper 回灌后 query-il2cpp --grep coin 命中 4 个方法，x64dbg 硬件写断点确认 RVA 0x2F1A4C0 的 AddCoin 就是金币写入点",
+        "Mono 端游：Managed/Assembly-CSharp.dll 里 PlayerPrefs.SetInt 存档，反算 xor+base64 得到金币，patch 掉 Assembly-CSharp 哈希自检后改档成功"
+      ]
+    },
+    {
+      "slug": "re-emulation-sidechannel",
+      "name": "异架构仿真与指令计数侧信道",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb-multiarch",
+        "qemu-aarch64",
+        "qemu-mips",
+        "objdump"
+      ],
+      "triggers": [
+        "qemu",
+        "unicorn",
+        "qiling",
+        "mips",
+        "arm",
+        "riscv",
+        "firmware",
+        "sidechannel",
+        "指令计数",
+        "仿真"
+      ],
+      "description": "没板子就借 CPU 的嘴说话：qemu-user 把固件跑起来取现场，Unicorn 把校验函数剥成可 hook 的孤岛，再用 UC_HOOK_CODE 数指令——逐字节比较的校验器会把「正确前缀有多长」写成执行条数，最大值就是下一个字节；量不出 ≥5% 间隔就是噪声没压干净，不是结论。",
+      "path": "builtin/re-emulation-sidechannel/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "ARM64 固件无板子：qemu-aarch64 -g 1234 + gdb-multiarch 取到校验函数入口与入参寄存器，落到 Unicorn 后 UC_HOOK_CODE 计数，逐字节爆破 12 位得到 flag{Arm64_emul8}",
+        "MIPS 大端路由器固件：qemu-mips -L sysroot -strace 先看它读哪个文件，再用 helper.py gen-emu 生成骨架 map 固件基址，MMIO 兜底看到 0xB8000000 的读，确认校验在用户态后直接数指令"
+      ]
+    },
+    {
+      "slug": "re-go-rust-wasm",
+      "name": "Go/Rust 剥离符号与 WebAssembly 逆向",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "objdump",
+        "readelf"
+      ],
+      "triggers": [
+        "golang",
+        "gopclntab",
+        "rust",
+        "lang_start",
+        "wasm",
+        "wat",
+        "webassembly",
+        "go",
+        "剥离符号"
+      ],
+      "description": "先用 helper.py inspect 判容器与语言指纹，Go 走 pclntab→funcnametab 批量恢复符号并处理 (ptr,len) 无终止符的 string，Rust 顺 panic 串与 lang_start 闭包反推业务函数，WASM 解段表后把导出函数当预言机枚举，业务子图落画布、运行时噪声全部折叠。",
+      "path": "builtin/re-go-rust-wasm/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 strip 过的 Go 样本跑 helper.py inspect --json，按 pclntab 偏移用 GoReSym 回填函数名，再从 main.check 的 (ptr,len) 参数解出校验串",
+        "对 Rust 样本从 panicked at 串 xref 定位业务函数，用 lang_start 闭包指针确认用户 main，最后用 wasm-exports 生成 Node 脚本枚举 WASM 导出函数"
+      ]
+    },
+    {
+      "slug": "re-obfuscation-mba",
+      "name": "控制流平坦化、花指令与 MBA 化简",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "objdump"
+      ],
+      "triggers": [
+        "ollvm",
+        "flatten",
+        "bcf",
+        "opaque",
+        "mba",
+        "junk",
+        "平坦化",
+        "花指令",
+        "不透明谓词"
+      ],
+      "description": "先按指纹判出 OLLVM 平坦化 / BCF / 花指令 / MBA 四层，再用 state 常量还原真实块序、用 mba-check 判恒真并剪边、用 Unicorn 块模拟证明化简没改语义，最后 raw_asm 与 cleaned_code 双轨沉淀到画布。",
+      "path": "builtin/re-obfuscation-mba/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 ./chall 跑 helper.py junk-scan --json 命中 E8 00000000 与 74 xx 75 xx；re-mcp 反编译看到 while(1)+switch(state)，按块尾 mov [rbp-0x1C], imm 还原 9 个真实块顺序",
+        "把 BCF 谓词 (x*(x+1))&1 丢进 mba-check --b 0 --bits 32 拿到 proved=True，set_comment 标记后把 jnz 剪成 jmp，再复跑 decompile_function 对比 JUMPOUT 数量",
+        "对 MBA 膨胀块用 mba-check 判 (x^y)+2*(x&y) 与 x+y 等价（z3 unsat），再用 Unicorn 块模拟 64 组样本复验输出一致后落 canvas 双轨节点"
+      ]
+    },
+    {
+      "slug": "re-patch-hook-bypass",
+      "name": "二进制 Patch、Frida 插桩与 dlopen 直调",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "patchelf",
+        "gcc"
+      ],
+      "triggers": [
+        "patch",
+        "hook",
+        "frida",
+        "interceptor",
+        "ld_preload",
+        "ctypes",
+        "dlopen",
+        "bypass",
+        "打补丁",
+        "插桩",
+        "直调",
+        "oracle"
+      ],
+      "description": "不硬逆算法，用文件 Patch 改分支、内存 Patch 改运行态、Frida Hook 改参数/返回值、NativeFunction 与 dlopen/ctypes 直调把内部函数当预言机；所有干预都要留原始/干预后行为差分与可回滚备份。",
+      "path": "builtin/re-patch-hook-bypass/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 x.exe 在 0x1400012F4 把 jz 改成 jmp（文件偏移同改），跑原始/补丁两份对比输出",
+        "对 libchall.so 用 ctypes 直调 check(char*) 当预言机，逐字节枚举出 flag 前缀"
+      ]
+    },
+    {
+      "slug": "re-python-pyc-packer",
+      "name": "Python pyc 与 PyInstaller/Nuitka/Cython 逆向",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3"
+      ],
+      "triggers": [
+        "pyc",
+        "pyinstaller",
+        "nuitka",
+        "cython",
+        "marshal",
+        "dis",
+        "opcode",
+        "打包",
+        "反编译"
+      ],
+      "description": "先按 cookie/TOC/符号判出打包层，再逐层解到 pyc 或裸 marshal：头按 16/12/8 三档修，magic 以样本自带（PYZ 头 offset 4）为准，opcode 表以随包 python3x.dll 的 _PyOpcode_OpName 为准，最后 marshal+dis 递归还原校验逻辑并落画布。",
+      "path": "builtin/re-python-pyc-packer/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 dist/app.exe 跑 helper.py detect --json：cookie@0x6a1b18 是 88B 布局 → 包起点 0x54600 → TOC 0x6a0cd8 逐条走 65 项，'z' 项是 PYZ.pyz，再解一层拿 100 个模块",
+        "PYZ 里 'core' 是裸 marshal（首字节 0xE3）→ 补 16B 头 a70d0d0a → helper.py disasm-pyc 导出 3 个 code object，verify 的 62 条指令里定位 COMPARE_OP/== 与 SEED 常量表"
+      ]
+    },
+    {
+      "slug": "re-to-pwn-handoff",
+      "name": "逆向转 Pwn：原语定位与能力交接",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "checksec",
+        "readelf",
+        "objdump"
+      ],
+      "triggers": [
+        "pwn",
+        "exploit",
+        "overflow",
+        "uaf",
+        "seccomp",
+        "rop",
+        "handoff",
+        "原语",
+        "交接"
+      ],
+      "description": "逆向的终点不是看懂，是交出 pwn 能直接消费的四件凭据：原语地址、cyclic 实测偏移、PT_GNU 头判出的保护面、可复现的最小输入；四件不齐就等于没交。",
+      "path": "builtin/re-to-pwn-handoff/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 ./notes 跑 helper.py handoff-prep --json：NX=on PIE=off Canary=off RELRO=partial、read@plt=0x401030；反编译定位 read(0,&buf,0x200)、buf 在 rbp-0x50，cyclic 实测偏移 88（不是估算的 72），PoC 三次崩在 pc=0xdeadbeef，落 capability(unlocks) 交接",
+        "UAF 样本：free 后未置空 + realloc 后旧指针仍在用，可控字段落在 tcache safe_link 前 8 字节，capability 直接建议 double-free → tcache poisoning，而不是回头再逆一遍"
+      ]
+    },
+    {
+      "slug": "re-triage-static-dynamic",
+      "name": "ELF/PE 通用动静结合分诊打法",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "objdump",
+        "readelf",
+        "checksec",
+        "r2"
+      ],
+      "triggers": [
+        "triage",
+        "re",
+        "ida",
+        "ghidra",
+        "reva",
+        "x64dbg",
+        "gdb",
+        "pwndbg",
+        "main",
+        "调用链",
+        "静态分析",
+        "动态调试"
+      ],
+      "description": "先 30 秒画像，再用 re-mcp/ReVa 把入口收敛到主逻辑与关键调用链；静态卡在间接调用/运行时数据时按门限切 gdb 或 x64dbg-mcp 验证猜想；每个函数按双名双轨沉淀到画布并收敛大节点。",
+      "path": "builtin/re-triage-static-dynamic/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 ./chall 跑 helper.py triage --json，从 main 只追 2 层调用图，遇到 call rax 才切 gdb 断点抓目标",
+        "对 x.exe 用 x64dbg-mcp LoadBinary → SetBreakpoint(entry) → TraceInto 抓间接调用目标，回填 IDA 注释并落画布"
+      ]
+    },
+    {
+      "slug": "re-unpack-antidebug",
+      "name": "加壳脱壳与反调试绕过（动静结合）",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "checksec",
+        "readelf",
+        "objdump",
+        "patchelf",
+        "radare2",
+        "qemu-x86_64"
+      ],
+      "triggers": [
+        "upx",
+        "packer",
+        "unpack",
+        "smc",
+        "oep",
+        "iat",
+        "anti-debug",
+        "frida",
+        "x64dbg",
+        "ptrace",
+        "rdtsc",
+        "脱壳",
+        "加壳",
+        "反调试"
+      ],
+      "description": "30 秒判型 UPX/魔改壳/SMC 样本；静态定位解密循环并让 Unicorn 自己解出明文；静态卡住再切 x64dbg-mcp 抓 OEP 与已填 IAT，Frida/GDB 过 Windows 与 Linux 反调试；脱壳映像回灌 IDA/ReVa 修符号并收敛到画布。",
+      "path": "builtin/re-unpack-antidebug/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 D:/ctf/packed.exe 先 helper.py scan --json 判型，再走 x64dbg-mcp：DetectOEP 定 OEP → DumpModule 落盘 → 回灌 re-mcp 重建 IAT 与 real_main",
+        "对 ./chall 静态定位 SMC 解密循环，用 Unicorn 让样本自己解出明文 .text，只对干净代码做 IDA 分析"
+      ]
+    },
+    {
+      "slug": "re-vm-bytecode",
+      "name": "自定义 VM 与虚拟化字节码逆向",
+      "category": "binary-re",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "objdump"
+      ],
+      "triggers": [
+        "vm",
+        "dispatcher",
+        "bytecode",
+        "opcode",
+        "handler",
+        "vmp",
+        "虚拟机",
+        "字节码",
+        "分发器"
+      ],
+      "description": "先用 dispatcher 三形态锁定分发点，再从跳表/指针数组批量反编译出 opcode→handler 表，用 trace 校正变长/别名/漏项后生成反汇编器；表错一格，后面全是幻觉。",
+      "path": "builtin/re-vm-bytecode/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "windows",
+        "wsl",
+        "linux"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 ./vm.bin 跑 helper.py stat --json 判出变长编码，从 jpt_4011C0 批量 decompile 出 48 条 opcode→handler，trace 采样 2048 行补齐 3 个漏项",
+        "x64dbg-mcp 在 0x1400011C0 下断 + ReadMemory([rbx],0x20) 抓 VPC，校正表后用 helper.py disasm 还原出 32 字节校验逻辑"
+      ]
+    },
+    {
+      "slug": "pwn-env-triage-patch",
+      "name": "Pwn 起手环境对齐与保护面体检",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "readelf",
+        "objdump",
+        "checksec",
+        "patchelf",
+        "pwninit",
+        "seccomp-tools",
+        "ldd",
+        "strings"
+      ],
+      "triggers": [
+        "checksec",
+        "patchelf",
+        "pwninit",
+        "libc",
+        "ld",
+        "interp",
+        "relro",
+        "seccomp",
+        "handoff"
+      ],
+      "description": "起手三件事一次做完：ELF 结构出保护面（不信 checksec 口述）、patchelf/pwninit 把 libc+ld 换成题目那一份并用 ldd 复核、消费 re-to-pwn-handoff 的 handoff.json 补缺口；seccomp 没 dump 一律记未知。",
+      "path": "builtin/pwn-env-triage-patch/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对 G:\\Handler\\temp\\_pwn-spec\\fixtures\\vuln 跑 triage：sha256 87b1171de02d…、EXEC 非 PIE、NX=on、full RELRO（DT_BIND_NOW + FLAGS_1 NOW）、无 canary、interp=/lib64/ld-linux-x86-64.so.2、needed=[libc.so.6]；patch-plan 用夹具 libc.so.6(2.42-13) 配系统 ld(2.43-8) 直接判 FAIL：libc=2.42 ld=2.43，提示 startup 会 undefined symbol __nptl_change_stack_perm。",
+        "vuln_canary 是 ET_DYN+PT_INTERP → PIE=on，PT_GNU_RELRO 在但无 BIND_NOW → RELRO=partial，__stack_chk_fail 在 dynsym → Canary=on，.got 可写 @0x3fc0：路线从改 GOT 转成先泄露 canary。",
+        "把 libc.so.6 的 NEEDED 用 patchelf --replace-needed 指到 /usr/lib32/libc.so.6，运行直接 error while loading shared libraries: /usr/lib32/libc.so.6: wrong ELF class: ELFCLASS32 —— 位数对齐不是可选项。"
+      ]
+    },
+    {
+      "slug": "pwn-stack-rop-ret2libc",
+      "name": "栈溢出到 ret2libc / ret2csu / 栈迁移",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "objdump",
+        "ROPgadget",
+        "one_gadget",
+        "readelf"
+      ],
+      "triggers": [
+        "stack-overflow",
+        "cyclic",
+        "canary",
+        "ret2libc",
+        "ret2csu",
+        "pivot",
+        "rop",
+        "movaps",
+        "offset"
+      ],
+      "description": "偏移只认 cyclic -l 实测（源码 char[64] 实测常是 88 不是 72）；崩在 ret 上说明踩的是 saved rbp；ret2libc 要 saved rbp 写回、要对齐补 ret、要用 ldd 验过的 libc 算偏移，三件缺一件就只回显不给 shell。",
+      "path": "builtin/pwn-stack-rop-ret2libc/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "fixture vuln：option 5 的 read(0, rbp-0x50, 0x200)，cyclic 200 灌入后 SIGSEGV at 0x401534（ret 指令），rbp=0x6161617661616175、[rsp]=0x6161617861616177，cyclic -l 得 88（rbp 偏移 80）；源码看着像 72+8，实测 88。",
+        "同一题 ret2libc：%9$s 读 puts@got=0x403fb8 得 2.43-8 的 puts=0x730faf459d60 → base=0x730faf3d8000（页对齐自检通过），链 [ret, pop rdi, /bin/sh, system] = 120 字节，回显 PWNED_42 / uid=0(root)。",
+        "去掉链首那个 ret gadget 后同一份 payload 崩在 do_system+101 movaps %xmm1,(%rsp)，rsp=0x7ffe987a7ec8（低半字节 8）——16 字节对齐不是玄学，是这条指令的硬要求。"
+      ]
+    },
+    {
+      "slug": "pwn-fmtstr-exploitation",
+      "name": "格式化字符串：偏移实测到任意读写",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "objdump",
+        "readelf",
+        "checksec",
+        "one_gadget"
+      ],
+      "triggers": [
+        "fmtstr",
+        "format-string",
+        "hhn",
+        "leak",
+        "got-overwrite",
+        "printf",
+        "arbitrary-write",
+        "slot"
+      ],
+      "description": "判据是'槽位实测 + 地址表塞包尾 + 增量写自校验'三件齐：fmt_offset 必须来自 gdb 数槽，%n 目标地址必须落在格式串之后，生成的 %hhn 序列要用模拟器回放逐字节对得上；缺一件就会写成'看起来能打'的空 payload。",
+      "path": "builtin/pwn-fmtstr-exploitation/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "样本 fmt4（char buf[0x100]; read(0,buf,0x100); printf(buf) 回环，partial RELRO）：gdb 断在 call printf 处 x/30gx $rsp 数出 buf 在槽 6；%4$s 因地址含 \\x00 被截断只剩 3 字节，改成 b'%7$s'+b'A'*4+p64(0x404008) 后读到 printf@libc=0x7ffff7e12dc0，减 printf 偏移 0x5adc0 得 base=0x7ffff7db8000",
+        "同一题写 printf@got=system(0x7ffff7e0c1b0)：helper.py plan --offset 6 --mode hhn 产出 8 条 %hhn、末尾计数 255、载荷 144 字节、地址表起始 80、slot_base=16，回填后 printf(buf) 变成 system(buf)，发 /bin/sh 拿到 shell 并回显 PWNED-0",
+        "夹具 vuln 的 fmt 分支（printf@0x40151c，buf=rbp-0x50，read 上限 0x100）：实测 buf 在槽 8 而不是 6，槽 6 是 0x600008000、槽 7 是残留指针；同一份 payload 按槽 6 装配会写到 0x40400b 附近的错误字节上，进程不报错，直到触发时才 EOF"
+      ]
+    },
+    {
+      "slug": "pwn-shellcode-seccomp-orw",
+      "name": "Shellcode 与 seccomp 沙箱 ORW 逃逸",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "seccomp-tools",
+        "objdump",
+        "readelf",
+        "strace"
+      ],
+      "triggers": [
+        "seccomp",
+        "orw",
+        "shellcode",
+        "openat",
+        "bpf",
+        "sandbox",
+        "badbyte",
+        "retfq",
+        "mprotect"
+      ],
+      "description": "判据是'dump 出来逐号求值 + 路线按允许集选 + shellcode 字节与坏字节约束对齐'：seccomp-tools 的 raw 行要真跑 BPF 解释器算出每个 syscall 的落点（ALLOW/ERRNO/KILL 三者对利用结论完全不同），ORW 骨架要真能在沙箱里把 flag 打出来，坏字节要先扫再编码。",
+      "path": "builtin/pwn-shellcode-seccomp-orw/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "sandbox 样本（RWX 页 + prctl 装 BPF）跑 seccomp-tools dump 得 13 条规则：allow=read/write/open/exit/openat，其余 RET_ERRNO(1)；helper.py parse-seccomp 逐号求值确认 execve 落在 ERRNO 而非 KILL，i386 探针全部 KILL_PROCESS → retain 32 位路线判死",
+        "helper.py orw --variant openat 产出 83 字节骨架（lea rsi,[rip+path] + mov rax,257 + AT_FDCWD -100），喂进 sandbox 读同目录 flag，回显 FLAG{orw_ok_2f9a}；再用 encode --find-key 得 key=2，19 字节解码 stub + 83 字节编码体（共 102 字节）同样打通"
+      ]
+    },
+    {
+      "slug": "pwn-srop-dlresolve-advanced",
+      "name": "无 Leak 栈利用：SROP / ret2dlresolve / 部分覆盖 / BROP",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "pwndbg",
+        "readelf",
+        "objdump",
+        "ROPgadget",
+        "checksec"
+      ],
+      "triggers": [
+        "srop",
+        "sigreturn",
+        "ret2dlresolve",
+        "partial-overwrite",
+        "brop",
+        "gadget",
+        "no-leak",
+        "relro"
+      ],
+      "description": "没有 leak、gadget 极窄时的四条出路：syscall gadget + rax=15 走 rt_sigreturn 拿全寄存器、伪造 Elf64_Sym/Rela 让 resolver 自己查 system、部分覆盖 1-2 字节改返回地址、fork 服务上用崩溃/不崩溃二分出 gadget；每条都给可计算的偏移与实测判据。",
+      "path": "builtin/pwn-srop-dlresolve-advanced/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "vuln（非 PIE、full RELRO、无 canary）实测 ret_off=0x58(88)：`b *0x401533` 后 `cyclic -l *(long*)($rbp+8)` 回显 Found at offset 88；read@plt=0x401060、plt0=0x401020、可写段只剩 0x404000-0x4040c0，于是不走 GOT 改写走 SROP：frame 落 0x404300，rax=59/rdi=/bin/sh/rip=syscall",
+        "同一夹具做 ret2dlresolve：read 写入 0x404100，helper 解出 sym@0x404108、str@0x404120、rela@0x404138，st_name=0x3c48、sym_index=654、reloc_index=631(0x277)，链为 p64(0x401020)+p64(0x277)+p64(ret)，_dl_fixup 断点里 reloc_arg 应为 0x277",
+        "PIE 只泄露低 2 字节时：orig=0x555555556a20 → target=0x555555556b30，覆盖 2 字节 payload=306b，高 6 字节保持原值；同一页内低 12 位固定，页号 4 位 → 16 次命中（fork 服务一次爆完）"
+      ]
+    },
+    {
+      "slug": "pwn-heap-tcache-fastbin",
+      "name": "glibc 2.27–2.39 小堆：tcache poisoning / fastbin dup / Botcake",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "pwndbg",
+        "readelf",
+        "objdump",
+        "checksec"
+      ],
+      "triggers": [
+        "tcache",
+        "fastbin",
+        "safe-linking",
+        "double-free",
+        "botcake",
+        "hooks",
+        "uaf",
+        "glibc"
+      ],
+      "description": "小堆题的判据链条：chunk size→下标算死、key 字段在第几个 qword、2.32 起 fd 必须先 mangle、2.34 起没有 hooks 只能转 FSOP；每条都给版本分档、可复算的偏移和真实报错原文。",
+      "path": "builtin/pwn-heap-tcache-fastbin/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "2.43 本地实测：chunk 0x70 的 tcache idx=5，`tcachebins 0x70 [7]: 0x4052b0 —▸ 0x405240 —▸ … —▸ 0x405010 ◂— 0`；UAF 写 fd 时因 safe-linking 必须算 (0xf43d010>>12)^0x404040=0x40b47d，写进去后两次 malloc 的第二次返回 0x404040，回显 PWNED_BY_TCACHE",
+        "2.31 路线：chunk 0x70 ×7 填满 tcache → free(victim) → UAF 清 key（chunk 第二 qword）→ 再 free 一次 → fd 写明文 __free_hook → malloc×2 → 写 system；忘清 key 的报错原文是 `free(): double free detected in tcache 2`",
+        "2.39/2.35 libc 实测 readelf：__free_hook 符号仍在（0x20a148 / 0x2214a8）但 free() 不再调用，改打 _IO_list_all=0x2044c0 / _IO_wfile_jumps=0x202228（2.39）与 0x21b680 / 0x2170c0（2.35）"
+      ]
+    },
+    {
+      "slug": "pwn-heap-unsorted-largebin",
+      "name": "大堆三件套：Unsorted Leak / Off-by-NULL 重叠 / Largebin Attack",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "pwndbg",
+        "readelf",
+        "checksec",
+        "one_gadget"
+      ],
+      "triggers": [
+        "unsorted bin",
+        "largebin",
+        "off-by-null",
+        "einherjar",
+        "spirit",
+        "overlapping chunk",
+        "unlink",
+        "nextsize",
+        "free_hook"
+      ],
+      "description": "把大堆的三条稳定原语落到可执行的数字上：unsorted 泄露（fd/bk 指向 main_arena+0x60）、off-by-NULL 造重叠（size 清低字节 + prev_size 对齐前块真实 size）、largebin 的 nextsize 链任意写；每条都给 glibc 版本门槛与 abort 判读。",
+      "path": "builtin/pwn-heap-unsorted-largebin/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "0x430 chunk 超过 tcache 上限 0x410，free 后直接进 unsorted，show 读到 fd=bk=0x7ffff7fc4be0（main_arena 0x7ffff7fc4b80 + 0x60）→ libc_base=0x7ffff7dd8000；helper.py largebin-index --size 0x430 判 [96] largebin[0xc00]，随后用重叠把 tcache fd 指到 2.31 的 __free_hook=+0x1eeb28",
+        "off-by-NULL：victim size 0x121 清低字节为 0x100，prev_size 写 0x430（前块真实 size），free(victim) 合并回 0x555555559290；helper.py offbyone --mode einherjar 判 feasible，再 tcache poisoning 到 __free_hook"
+      ]
+    },
+    {
+      "slug": "pwn-heap-fsop-iofile",
+      "name": "FSOP：House of Apple 2 / stdout 任意读 / setcontext ORW",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "pwndbg",
+        "readelf",
+        "one_gadget"
+      ],
+      "triggers": [
+        "fsop",
+        "house of apple",
+        "house of kiwi",
+        "house of cat",
+        "iofile",
+        "stdout leak",
+        "setcontext",
+        "exit funcs",
+        "wide vtable"
+      ],
+      "description": "glibc 2.34+ 没有 hook 之后的四条执行流路线与它们的可判定落点：House of Apple 2 三层伪造（FILE→wide_data→wide_vtable 0x68）、_IO_wfile_jumps 偏移怎么算、setcontext 在目标 libc 上的真实 pivot 偏移、stdout 0xfbad1800 任意读、_exit_funcs 的 PTR_MANGLE。",
+      "path": "builtin/pwn-heap-fsop-iofile/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "2.42 实测：helper.py setcontext-scan --libc libc.so.6 给出 pivot=+0x35 `mov rsp,[rdx+0xa0]`（基址 rdx，不是 rdi），rax 被 xor eax,eax 清掉；同 libc 的 _IO_wfile_jumps=0x1e6228、_IO_wdoallocbuf 里是 `call [rax+0x68]`",
+        "2.31 转 2.35 口径：__free_hook 只剩符号（2.42 实测仍在 0x1ee1c8 但无调用点），改走 _IO_list_all → fake FILE(_flags='  sh;', write_ptr=1, vtable=_IO_wfile_jumps) → wide_vtable[0x68]=system，触发点 exit()"
+      ]
+    },
+    {
+      "slug": "pwn-cross-arch-mips-arm",
+      "name": "跨架构 Pwn：AArch64/MIPS/RISC-V",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "qemu-user",
+        "gdb-multiarch",
+        "qemu-aarch64",
+        "qemu-mipsel",
+        "ROPgadget",
+        "readelf",
+        "objdump"
+      ],
+      "triggers": [
+        "cross-arch",
+        "aarch64",
+        "arm32",
+        "mips",
+        "riscv",
+        "qemu-user",
+        "gdb-multiarch",
+        "delay-slot",
+        "thumb",
+        "endian"
+      ],
+      "description": "e_machine/e_flags/端序先定运行时口径，再用 qemu-user + gdb-multiarch 把偏移和链子落成实测数字；AArch64 的 x30 与 16 字节栈对齐、MIPS 的 delay slot 与 I-Cache、ARM 的 Thumb 位、RISC-V 的 2 字节 gadget 边界，任何一格算错链子就整条错位。",
+      "path": "builtin/pwn-cross-arch-mips-arm/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "对一个手搓的 AArch64 静态 ELF（0x400078 入口，vuln 帧 0x30、buf=sp+0x10、read(0,buf,0x200)）：cyclic 实测 x29 偏移 0x20、x30 偏移 0x28，且链子落点不是 x30+8 而是 buf+0x50（`ldp x29,x30,[sp],#0x30` 把 sp 一次推了 0x30）；最终 openat/read/write 三段 ORW 打出 flag{aarch64_x30_postindex_0x50}",
+        "对一个 mipsel o32 的 busybox 风格目标：identify 判出 EI_DATA=big→qemu-mips、-L /usr/mips-linux-gnu、gdb `set architecture mips`；ROP 链按 8 字节一格（gadget + delay slot）排，$ra 覆盖后先执行 delay slot 里的 nop 才真正跳"
+      ]
+    },
+    {
+      "slug": "pwn-kernel-lpe-basics",
+      "name": "Linux 内核提权入门：QEMU + UAF → creds",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gcc",
+        "qemu-system-x86_64",
+        "cpio",
+        "pahole",
+        "ROPgadget",
+        "gdb",
+        "extract-vmlinux"
+      ],
+      "triggers": [
+        "kernel",
+        "lpe",
+        "qemu",
+        "initramfs",
+        "cpio",
+        "smep",
+        "smap",
+        "kpti",
+        "kaslr",
+        "msg-msg",
+        "modprobe"
+      ],
+      "description": "先解析 run.sh 定保护面（KASLR/SMEP/SMAP/KPTI 四项决定路线），再解 initramfs 找到漏洞设备，最后在 vmlinux 上抽符号把 commit_creds 链或 modprobe_path 链落到实测地址；四项里任何一项判错，exp 的失败形态都长一样（静默 panic）。",
+      "path": "builtin/pwn-kernel-lpe-basics/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "run.sh 解析：-append 'root=/dev/ram rw console=ttyS0 oops=panic panic=1 quiet kaslr' + -cpu kvm64,+smep,+smap + -s → KASLR=on SMEP=on SMAP=on KPTI=unknown；结论是要泄露 kernel_base、要 ROP 到内核 gadget、回用户态走 swapgs_restore_regs_and_return_to_usermode+22；quiet 还会压掉 dmesg 泄露点",
+        "initramfs.cpio.gz（头 1f 8b）→ gunzip 得裸 cpio → cpio -idmv 解出 /init，改 setsid cttyhack + chmod 777 /flag + insmod vuln.ko 顺序，重打包 find . -print0 | cpio --null -ov --format=newc | gzip -9；漏掉 mdev -s 则 /dev/vuln 不存在，exp 一 open 就 -ENOENT"
+      ]
+    },
+    {
+      "slug": "pwn-vm-jit-interpreter",
+      "name": "自定义 VM/解释器/JIT：OOB 转 AAR-AAW 与 RWX 覆盖",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "checksec",
+        "readelf",
+        "objdump",
+        "seccomp-tools"
+      ],
+      "triggers": [
+        "vm",
+        "bytecode",
+        "opcode",
+        "interpreter",
+        "jit",
+        "oob",
+        "aar",
+        "aaw",
+        "dispatch",
+        "rwx"
+      ],
+      "description": "VM 题的漏洞面只有三个数：索引的符号位、乘法/移位的宽度、执行段的权限。三个数钉死就能把 `stack[sp+idx]` 变成 AAR/AAW；钉不死就别写 exp，先回去把 imm 的 movsxd 和 imul 步长量出来。",
+      "path": "builtin/pwn-vm-jit-interpreter/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "recon",
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "./vm_runner 的 LOAD/STORE 索引是 imm32 且用 movsxd 符号扩展：vm_stack@0x405100、jit_len@0x4050e8，index=-3 时 STORE 把 jit_len 从 0x40 改成 0x1000，PATCH 0x800 才写得进 RWX 段 jit_code=0x7ffff7fce000+0x800，HALT 时 call jit_fn 直接进 ORW shellcode",
+        "对 `if (idx*8 < len)` 形态：helper.py solve-wrap --op mul --factor 8 --width 32 --limit 0x40 给 x=0x20000000，回绕成 0，比较通过而真实偏移是 0x100000000；idx 走 int32 时 0x404000 的 GOT 够不到（差 17592185516521 个元素），换 int64 索引才可达"
+      ]
+    },
+    {
+      "slug": "pwn-exploit-stabilize-debug",
+      "name": "Exploit 工程化：本地到远端的稳定打通",
+      "category": "binary-pwn",
+      "requires_bins": [
+        "python3",
+        "gdb",
+        "checksec",
+        "readelf",
+        "objdump",
+        "ROPgadget",
+        "seccomp-tools"
+      ],
+      "triggers": [
+        "exploit",
+        "stabilize",
+        "timeout",
+        "retry",
+        "brute",
+        "canary",
+        "libc",
+        "drift",
+        "gdb"
+      ],
+      "description": "本地打通不算通：把 exp 写成三态可切、每步有 timeout、失败能重连、爆破有期望次数、证据落 artifacts/brute.log 才算。同一份脚本在本地与远端表现不一致时，先量 libc 低 12 位、environ 偏移、PT_INTERP 与 stdio 缓冲，再改 payload。",
+      "path": "builtin/pwn-exploit-stabilize-debug/SKILL.md",
+      "license": "Apache-2.0",
+      "stages": [
+        "exploitation",
+        "verification"
+      ],
+      "os_support": [
+        "wsl",
+        "linux",
+        "windows"
+      ],
+      "author": "4nubisr00t",
+      "version": "1.0.0",
+      "examples": [
+        "本地 ./vuln 用 Debian GLIBC 2.42 的 libc 打通，远端 leak puts=0x7f3a2c0c8be0：低 12 位 0xbe0 与本地 puts 偏移 0x80be0 吻合，base=0x7f3a2c048000 页对齐 → 同一个 libc；换成 0x80bf0 立刻不吻合，说明低 12 位是最便宜的指纹",
+        "52 字节栈溢出的 canary 爆破：fork 服务下 8 字节 canary 平均 8×128=1024 次连接，`\\x00` 首字节 1 次命中，每字节失败判据是 SIGABRT(-6)/stack smashing，成功是 exit 0；部分覆盖只猜低 12 位页内偏移，256 个候选、期望 128 次，重连成本决定 THREADS 上限"
       ]
     }
   ]

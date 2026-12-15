@@ -1992,6 +1992,42 @@ mod tests {
                 "record_wp_step must expose {key} property"
             );
         }
+
+        let upsert = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "canvas_upsert_node")
+            .expect("canvas_upsert_node tool schema");
+        for key in [
+            "node_id",
+            "title",
+            "summary",
+            "kind",
+            "parent_ids",
+            "edge_label",
+            "original_name",
+            "semantic_name",
+            "address",
+            "raw_pseudocode",
+            "cleaned_code",
+            "raw_asm",
+            "extracted_data",
+        ] {
+            assert!(
+                upsert["function"]["parameters"]["properties"][key].is_object(),
+                "canvas_upsert_node must expose {key}"
+            );
+        }
+
+        let group = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "canvas_group_nodes")
+            .expect("canvas_group_nodes tool schema");
+        for key in ["group_id", "title", "summary", "member_ids", "collapsed_default"] {
+            assert!(
+                group["function"]["parameters"]["properties"][key].is_object(),
+                "canvas_group_nodes must expose {key}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2101,10 +2137,14 @@ mod tests {
         assert!(!boot.routing_groups.is_empty());
         assert!(!boot.gateway_status.listen.is_empty());
 
-        // v0.6.4 Gate 1: Fresh PC bootstrap yields 48 builtin skills, 13 KB categories, memory dir, and zero startup errors
+        // v0.6.5 Gate 1: Fresh PC bootstrap yields 72 builtin skills (48 upstream + 12 modular RE + 12 modular Pwn skills), 13 KB categories, memory dir, and zero startup errors
         let builtin_catalog = state.list_builtin_skill_catalog();
-        assert_eq!(builtin_catalog.len(), 48);
+        assert_eq!(builtin_catalog.len(), 72);
         assert!(builtin_catalog.iter().all(|s| s.installed));
+        assert!(builtin_catalog.iter().any(|s| s.slug == "re-unpack-antidebug" && s.installed));
+        assert!(builtin_catalog.iter().any(|s| s.slug == "re-triage-static-dynamic" && s.installed));
+        assert!(builtin_catalog.iter().any(|s| s.slug == "pwn-env-triage-patch" && s.installed));
+        assert!(builtin_catalog.iter().any(|s| s.slug == "pwn-heap-fsop-iofile" && s.installed));
         for cat in handler_mcp::KB_CATEGORIES {
             assert!(fresh_home.join("kb").join(cat).is_dir(), "missing kb category {cat}");
         }
@@ -2971,16 +3011,39 @@ mod tests {
         assert_eq!(s1.len(), 1);
         assert_eq!(s2.len(), 1);
 
-        // 4. Kali Tool Packs (5 packs)
+        // 4. Kali Tool Packs (5 packs) & upgraded RE pack + catalog
         let packs = state.list_kali_tool_packs();
         assert_eq!(packs.len(), 5);
+        let re_pack = packs
+            .iter()
+            .find(|p| p.id == "kali_re")
+            .expect("kali_re pack");
+        for item_id in ["upx", "wabt", "apktool", "re_py_libs", "frida", "qemu_user", "pwn_extras", "kernel_pwn"] {
+            assert!(
+                re_pack.items.iter().any(|i| i.id == item_id),
+                "missing kali_re item: {item_id}"
+            );
+        }
+        let builtin_tools = handler_runner::ToolRegistry::builtin_catalog();
+        for tool_id in ["upx", "wasm2wat", "apktool", "jadx", "pycdc", "frida", "patchelf", "qemu-x86_64", "seccomp-tools", "pwninit", "ropper", "qemu-system-x86_64"] {
+            assert!(
+                builtin_tools.iter().any(|t| t.id == tool_id),
+                "missing builtin RE/Pwn tool: {tool_id}"
+            );
+        }
 
-        // 5. Magpie MCP Bus: 3 default builtins + 12 Discover MCPs + MCP Router RPC + lossless stash restore
+        // 5. Magpie MCP Bus: 3 default builtins + 14 Discover MCPs + MCP Router RPC + lossless stash restore
         let bus = state.mcp_bus_get_state().expect("mcp bus state");
         assert!(bus.library.iter().any(|m| m.id == "cve" && m.enabled));
         assert!(bus.library.iter().any(|m| m.id == "kb" && m.enabled));
         assert!(bus.library.iter().any(|m| m.id == "docker" && m.enabled));
-        assert_eq!(bus.discover.len(), 12);
+        assert_eq!(bus.discover.len(), 14);
+        for expected in ["re-mcp", "ghidra-reva-mcp", "x64dbg-mcp", "jadx-mcp", "pwndbg-mcp"] {
+            assert!(
+                bus.discover.iter().any(|d| d.id == expected),
+                "missing curated RE/Pwn discover MCP: {expected}"
+            );
+        }
 
         let delegate = crate::state::DesktopMcpRouterDelegate::new(state.clone_lightweight_for_swarm());
         let list_resp = delegate

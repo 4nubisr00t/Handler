@@ -97,7 +97,7 @@ pub struct SecurityToolStatus {
 pub struct ToolRegistry;
 
 impl ToolRegistry {
-    /// Returns the built-in 24-tool catalog spanning all 7 penetration domains.
+    /// Returns the built-in 36-tool catalog spanning all 7 penetration domains.
     pub fn builtin_catalog() -> Vec<SecurityToolSpec> {
         let rows: Vec<(&str, &str, &str, ToolCategory, &str, &str, Option<&str>)> = vec![
             ("nmap", "Nmap", "nmap", ToolCategory::ReconAsset, "nmap -sV -Pn -T4 {target}", "网络端口与服务指纹探测", Some("--version")),
@@ -118,6 +118,18 @@ impl ToolRegistry {
             ("radare2", "radare2", "r2", ToolCategory::PwnBinary, "r2 -q -c \"aaa; afl\" {binary}", "反汇编与控制流静态逆向", Some("-v")),
             ("checksec", "checksec", "checksec", ToolCategory::PwnBinary, "checksec --file={binary}", "ELF NX/PIE/Canary/RELRO 保护检查", Some("--version")),
             ("binwalk", "Binwalk", "binwalk", ToolCategory::PwnBinary, "binwalk -e {binary}", "固件与嵌套载荷解包提取", Some("--help")),
+            ("upx", "UPX", "upx", ToolCategory::PwnBinary, "upx -d {binary}", "UPX 壳快速识别与脱壳", Some("--version")),
+            ("wasm2wat", "WABT (wasm2wat)", "wasm2wat", ToolCategory::PwnBinary, "wasm2wat {binary} -o out.wat", "WebAssembly 二进制反编译为 WAT 文本", Some("--version")),
+            ("apktool", "Apktool", "apktool", ToolCategory::PwnBinary, "apktool d {target} -o out_apk", "Android APK 解包、Smali 与资源提取", Some("--version")),
+            ("jadx", "JADX", "jadx", ToolCategory::PwnBinary, "jadx -d out_src {target}", "Android DEX/APK 反编译为 Java 源码", Some("--version")),
+            ("pycdc", "pycdc (Decompyle++)", "pycdc", ToolCategory::PwnBinary, "pycdc {target}", "Python .pyc 字节码反编译（支持 3.9–3.13）", None),
+            ("frida", "Frida CLI", "frida", ToolCategory::PwnBinary, "frida -U -f {target} -l hook.js", "跨平台动态插桩、Hook 与运行时 Dump", Some("--version")),
+            ("patchelf", "PatchELF", "patchelf", ToolCategory::PwnBinary, "patchelf --set-interpreter {ld} {binary}", "ELF Interpreter / RPATH 修改与调试对齐", Some("--version")),
+            ("qemu-x86_64", "QEMU User", "qemu-x86_64", ToolCategory::PwnBinary, "qemu-x86_64 -g 1234 {binary}", "跨架构用户态仿真执行与 GDB Stub 联调", Some("--version")),
+            ("seccomp-tools", "Seccomp Tools", "seccomp-tools", ToolCategory::PwnBinary, "seccomp-tools dump {binary}", "Seccomp BPF 沙箱规则转储与审计", Some("--version")),
+            ("pwninit", "pwninit", "pwninit", ToolCategory::PwnBinary, "pwninit --bin {binary} --libc libc.so.6", "CTF Pwn 自动对齐 libc/ld 并生成模板", Some("--version")),
+            ("ropper", "Ropper", "ropper", ToolCategory::PwnBinary, "ropper --file {binary} --nocolor", "多架构 ROP/JOP/SYS Gadget 检索", Some("--version")),
+            ("qemu-system-x86_64", "QEMU System (Kernel)", "qemu-system-x86_64", ToolCategory::PwnBinary, "qemu-system-x86_64 -kernel bzImage -s", "Linux 内核态 Pwn 虚拟机与 GDB 联调", Some("--version")),
             ("impacket", "Impacket SecretsDump", "impacket-secretsdump", ToolCategory::LateralAd, "impacket-secretsdump {domain}/{user}:{pass}@{target}", "Windows/AD DCSync 与凭据提取", Some("-h")),
             ("nxc", "NetExec (nxc)", "nxc", ToolCategory::LateralAd, "nxc smb {target} -u {user} -p {pass}", "SMB/WinRM/LDAP 内网横向验证", Some("--version")),
             ("chisel", "Chisel", "chisel", ToolCategory::LateralAd, "chisel client {server} R:socks", "HTTP 隧道与内网 SOCKS 代理", Some("--version")),
