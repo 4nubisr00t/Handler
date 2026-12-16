@@ -413,6 +413,12 @@ impl GatewayState {
             if !api_key.trim().is_empty() && api_key.trim() != "local-no-key" {
                 req_builder = req_builder.bearer_auth(api_key.trim());
             }
+            if candidate.base_url.to_ascii_lowercase().contains("opencode.ai") {
+                req_builder = req_builder.header(
+                    "x-opencode-session",
+                    format!("handler-gw-{}-{}", candidate.provider, std::process::id()),
+                );
+            }
 
             let start = Instant::now();
             match req_builder.send().await {
@@ -576,6 +582,12 @@ impl GatewayState {
             let mut req_builder = self.http.post(&url).json(&upstream_body);
             if !api_key.trim().is_empty() && api_key.trim() != "local-no-key" {
                 req_builder = req_builder.bearer_auth(api_key.trim());
+            }
+            if candidate.base_url.to_ascii_lowercase().contains("opencode.ai") {
+                req_builder = req_builder.header(
+                    "x-opencode-session",
+                    format!("handler-gw-{}-{}", candidate.provider, std::process::id()),
+                );
             }
 
             let start = Instant::now();

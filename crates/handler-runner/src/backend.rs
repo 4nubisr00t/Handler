@@ -176,7 +176,7 @@ else
     fi
   fi
   if [ -n "$_HANDLER_DETECTED" ]; then
-    printf 'export http_proxy=%s https_proxy=%s HTTP_PROXY=%s HTTPS_PROXY=%s\n' "$_HANDLER_DETECTED" "$_HANDLER_DETECTED" "$_HANDLER_DETECTED" "$_HANDLER_DETECTED" > "$_HANDLER_PROXY_CACHE.tmp.$$" 2>/dev/null && mv -f "$_HANDLER_PROXY_CACHE.tmp.$$" "$_HANDLER_PROXY_CACHE" 2>/dev/null || true
+    printf 'export http_proxy=%s https_proxy=%s HTTP_PROXY=%s HTTPS_PROXY=%s no_proxy=127.0.0.1,localhost,::1 NO_PROXY=127.0.0.1,localhost,::1\n' "$_HANDLER_DETECTED" "$_HANDLER_DETECTED" "$_HANDLER_DETECTED" "$_HANDLER_DETECTED" > "$_HANDLER_PROXY_CACHE.tmp.$$" 2>/dev/null && mv -f "$_HANDLER_PROXY_CACHE.tmp.$$" "$_HANDLER_PROXY_CACHE" 2>/dev/null || true
     . "$_HANDLER_PROXY_CACHE" 2>/dev/null || true
   else
     printf '# no-host-proxy\n' > "$_HANDLER_PROXY_CACHE.tmp.$$" 2>/dev/null && mv -f "$_HANDLER_PROXY_CACHE.tmp.$$" "$_HANDLER_PROXY_CACHE" 2>/dev/null || true

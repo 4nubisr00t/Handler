@@ -64,7 +64,7 @@ pub fn is_operational_task(prompt: &str, target: &str, had_tools: bool) -> bool 
 
 pub fn looks_like_premature_stop(content: &str) -> bool {
     let low = content.to_ascii_lowercase();
-    if low.contains("flag{") || low.contains("ctf{") || low.contains("dasctf{") {
+    if detect_flag_candidate(content).is_some() {
         return false;
     }
     let cues = [
@@ -94,9 +94,70 @@ pub fn looks_like_premature_stop(content: &str) -> bool {
     cues.iter().any(|c| low.contains(c))
 }
 
+pub(crate) fn is_non_evidence_meta_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim(),
+        "Skill"
+            | "load_skill"
+            | "kb_search"
+            | "kb_read"
+            | "kb_list_tree"
+            | "memory_search"
+            | "memory_read"
+            | "memory_write"
+            | "memory_link"
+            | "cve_lookup"
+            | "cve_search"
+            | "cve_enrich"
+            | "cve_prioritize"
+            | "canvas_upsert_node"
+            | "canvas_group_nodes"
+            | "record_wp_step"
+            | "report_capability"
+            | "report_finding"
+            | "update_core_state"
+            | "mcp_discover_tools"
+            | "deliver_files"
+            | "AskUserQuestion"
+            | "list_dir"
+            | "Glob"
+    )
+}
+
 pub fn detect_flag_candidate(text: &str) -> Option<String> {
-    let re = Regex::new(r"(?i)\b(?:flag|ctf|dasctf|hgame|n1ctf|picoctf)\{[^}\r\n]{4,128}\}").ok()?;
-    re.find(text).map(|m| m.as_str().to_string())
+    let re = Regex::new(
+        r"(?i)\b(?:flag|[a-z0-9]{1,12}ctf|awdp|ctfshow|buuctf|xctf|qwb|ciscn|hgame|picoctf|htb|thm)\{[A-Za-z0-9_\-!@#$%^&*+=:;.,?/]{4,128}\}",
+    )
+    .ok()?;
+    for m in re.find_iter(text) {
+        let candidate = m.as_str();
+        let Some(brace_pos) = candidate.find('{') else {
+            continue;
+        };
+        let inner = candidate[brace_pos + 1..candidate.len().saturating_sub(1)]
+            .trim()
+            .to_ascii_lowercase();
+        if inner.contains("...")
+            || matches!(
+                inner.as_str(),
+                "xxx"
+                    | "xxxx"
+                    | "example"
+                    | "sample"
+                    | "placeholder"
+                    | "your_flag"
+                    | "your_flag_here"
+                    | "test"
+                    | "test_flag"
+                    | "redacted"
+                    | "flag_here"
+            )
+        {
+            continue;
+        }
+        return Some(candidate.to_string());
+    }
+    None
 }
 
 /// Builds a compact index of existing artifacts & scratch scripts so Coordinator and Workers
@@ -138,7 +199,7 @@ pub fn build_workspace_artifact_index(ws: &Workspace, run_id: &str) -> String {
 
 /// Persists a real evidence snippet under `artifacts/<run_id>/` when a capability/finding
 /// was extracted from a tool output that did not yet spill to disk.
-fn ensure_evidence_file(
+pub(crate) fn ensure_evidence_file(
     ws: &Workspace,
     run_id: &str,
     existing_path: Option<&str>,
@@ -177,6 +238,9 @@ pub async fn auto_extract_capabilities_and_findings(
     evidence_path_opt: Option<&str>,
     core_state: &mut CoreStateBlock,
 ) -> Vec<SessionCapabilityRecord> {
+    if is_non_evidence_meta_tool(command_or_tool) {
+        return Vec::new();
+    }
     let trimmed = output_text.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -1596,8 +1660,7 @@ where
     let sub_cancel = cancel.child_token();
     // Resolve the effective worker LLM target up-front: strictly inherits `target` unless
     // `target.route_group` explicitly points to a Handler `DelegentTiered` routing group.
-    let mut worker_target = crate::agent::resolve_soldier_llm_target(state, cfg, target);
-    worker_target.max_output_tokens = worker_target.max_output_tokens.min(4096).max(1024);
+    let worker_target = crate::agent::resolve_soldier_llm_target(state, cfg, target);
 
     let live_disp_id = start_subagent_dispatch_record(
         state,

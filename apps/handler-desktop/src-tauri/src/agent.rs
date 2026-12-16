@@ -29,9 +29,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_modes::{
     auto_extract_capabilities_and_findings, build_desktop_judge_router,
-    build_workspace_artifact_index, detect_flag_candidate, execute_master_worker_delegation,
-    execute_observer_audit, execute_swarm_legion, extract_concise_evidence_summary,
-    is_operational_task, list_available_external_cli_agents, looks_like_premature_stop,
+    build_workspace_artifact_index, detect_flag_candidate, ensure_evidence_file,
+    execute_master_worker_delegation, execute_observer_audit, execute_swarm_legion,
+    extract_concise_evidence_summary, is_non_evidence_meta_tool, is_operational_task,
+    list_available_external_cli_agents, looks_like_premature_stop,
     master_worker_extra_tools_for_state, phase_display, record_script_tracking,
     run_jev_finding_validation, swarm_extra_tools_for_state,
 };
@@ -45,7 +46,7 @@ pub struct ResolvedLlmTarget {
     pub api_key: String,
     pub model: String,
     pub is_local: bool,
-    pub max_output_tokens: usize,
+    pub max_output_tokens: Option<usize>,
     /// Canonical Handler routing group name ONLY when the target was resolved from a Handler
     /// routing group (`auto/<group>` or `req.group_name` fallback). Always `None` when the user
     /// explicitly selected a direct `<provider>/<model>`.
@@ -180,7 +181,7 @@ fn resolve_provider_target_optional(
     cfg: &GlobalConfig,
     provider_id: &str,
     model: &str,
-    max_output_tokens: usize,
+    max_output_tokens: Option<usize>,
     route_group: Option<String>,
 ) -> Option<ResolvedLlmTarget> {
     let provider = cfg.providers.get(provider_id)?;
@@ -216,7 +217,7 @@ fn resolve_provider_target_optional(
         api_key,
         model: model.to_string(),
         is_local,
-        max_output_tokens: max_output_tokens.clamp(1024, 32768),
+        max_output_tokens: max_output_tokens.filter(|&n| n > 0),
         route_group,
     })
 }
@@ -282,7 +283,7 @@ pub fn resolve_soldier_llm_target(
         cfg,
         &soldier.provider,
         &soldier.model,
-        soldier.max_output_tokens.max(1024),
+        None,
         Some(canonical_name.to_string()),
     )
     .unwrap_or_else(|| fallback.clone())
@@ -302,7 +303,7 @@ pub fn resolve_subagent_llm_target(
     cfg: &GlobalConfig,
     main_target: &ResolvedLlmTarget,
     selected_subagent: Option<&str>,
-    effort: ReasoningEffort,
+    _effort: ReasoningEffort,
 ) -> ResolvedLlmTarget {
     let pref = selected_subagent.map(str::trim).unwrap_or("");
     if !pref.is_empty() && !pref.eq_ignore_ascii_case("follow") && pref != "worker-llm" {
@@ -320,7 +321,7 @@ pub fn resolve_subagent_llm_target(
                         cfg,
                         &member.provider,
                         &member.model,
-                        member.max_output_tokens,
+                        None,
                         Some(canonical_name.to_string()),
                     ) {
                         return resolved;
@@ -336,7 +337,7 @@ pub fn resolve_subagent_llm_target(
                         cfg,
                         &prov_id,
                         clean_model,
-                        effort.max_output_tokens(),
+                        None,
                         None,
                     ) {
                         return resolved;
@@ -352,13 +353,12 @@ pub fn resolve_llm_target(
     state: &DesktopState,
     cfg: &GlobalConfig,
     req: &LaunchTaskRequest,
-    effort: ReasoningEffort,
+    _effort: ReasoningEffort,
 ) -> Result<ResolvedLlmTarget, String> {
     let label = req.model_label.as_deref().map(str::trim).unwrap_or("");
 
     let mut chosen_provider_id = String::new();
     let mut chosen_model = String::new();
-    let mut member_max_out: Option<usize> = None;
     let mut resolved_route_group: Option<String> = None;
 
     if let Some(group_name) = label.strip_prefix("auto/") {
@@ -368,7 +368,6 @@ pub fn resolve_llm_target(
             {
                 chosen_provider_id = member.provider.clone();
                 chosen_model = member.model.clone();
-                member_max_out = Some(member.max_output_tokens);
                 resolved_route_group = Some(canonical_name.to_string());
             }
         }
@@ -392,7 +391,6 @@ pub fn resolve_llm_target(
             {
                 chosen_provider_id = member.provider.clone();
                 chosen_model = member.model.clone();
-                member_max_out = Some(member.max_output_tokens);
                 resolved_route_group = Some(canonical_name.to_string());
             }
         }
@@ -454,16 +452,13 @@ pub fn resolve_llm_target(
         }
     };
 
-    let base_max_out = member_max_out.unwrap_or_else(|| effort.max_output_tokens());
-    let max_output_tokens = base_max_out.clamp(1024, 32768);
-
     Ok(ResolvedLlmTarget {
         provider_id: chosen_provider_id,
         base_url: provider.base_url.trim_end_matches('/').to_string(),
         api_key,
         model: chosen_model,
         is_local,
-        max_output_tokens,
+        max_output_tokens: None,
         route_group: resolved_route_group,
     })
 }
@@ -825,14 +820,17 @@ pub(crate) fn openai_tools_schema() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "file_path": { "type": "string" },
+                        "file_path": {
+                            "type": "string",
+                            "description": "Path to the target file to edit (relative to workspace or absolute)."
+                        },
                         "path": { "type": "string" },
                         "old_string": { "type": "string" },
                         "new_string": { "type": "string" },
                         "replace_all": { "type": "boolean" },
                         "description": { "type": "string" }
                     },
-                    "required": ["old_string", "new_string"]
+                    "required": ["file_path", "old_string", "new_string"]
                 }
             }
         }),
@@ -903,7 +901,7 @@ pub(crate) fn openai_tools_schema() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "Skill",
-                "description": "Load the full SKILL.md methodology & scripts of an installed or builtin Handler skill on demand.",
+                "description": "Load the full SKILL.md methodology, tool recipes, & scripts of an installed Handler skill by its exact slug from the Installed Skills Catalog in the system prompt.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -917,7 +915,7 @@ pub(crate) fn openai_tools_schema() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "kb_search",
-                "description": "Search the built-in Rust Knowledge Base (FTS5 + cybersecurity synonyms).",
+                "description": "Search the built-in Rust Knowledge Base (FTS5 + cybersecurity synonyms). Prefer short keywords and optionally filter by category (e.g. '01-Web', '02-Pwn', '03-Reverse', '07-Mobile').",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1268,7 +1266,98 @@ pub(crate) fn openai_tools_schema() -> Vec<Value> {
     ]
 }
 
-fn build_agent_system_prompt(
+pub(crate) fn build_compact_skill_catalog_summary(state: &DesktopState) -> String {
+    use std::collections::{BTreeMap, HashSet};
+
+    let hidden_slugs = state.load_hidden_skill_slugs();
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+
+    for item in state.list_builtin_skill_catalog() {
+        if !item.installed || !item.enabled {
+            continue;
+        }
+        let norm = handler_core::normalize_skill_slug(&item.slug);
+        if hidden_slugs.contains(&norm) || !seen_slugs.insert(norm) {
+            continue;
+        }
+        grouped.entry(item.category).or_default().push(item.slug);
+    }
+
+    if let Ok(entries) = fs::read_dir(&state.user_skills_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.join("SKILL.md").is_file() {
+                continue;
+            }
+            if let Some(slug) = path.file_name().and_then(|n| n.to_str()) {
+                let norm = handler_core::normalize_skill_slug(slug);
+                if hidden_slugs.contains(&norm) || !seen_slugs.insert(norm) {
+                    continue;
+                }
+                grouped
+                    .entry("user-custom".to_string())
+                    .or_default()
+                    .push(slug.to_string());
+            }
+        }
+    }
+
+    if grouped.is_empty() {
+        return String::new();
+    }
+
+    let priority = [
+        "binary-re",
+        "binary-pwn",
+        "web-api",
+        "mobile-iot",
+        "code-audit",
+        "crypto-web3",
+        "forensics-ir",
+        "cloud-native",
+        "internal-ad",
+        "ai-security",
+        "src-bounty",
+        "meta-orchestration",
+        "ctf",
+        "red-blue",
+        "general-dev",
+        "user-custom",
+    ];
+
+    let mut lines = Vec::new();
+    for cat in priority {
+        if let Some(mut slugs) = grouped.remove(cat) {
+            if slugs.is_empty() {
+                continue;
+            }
+            slugs.sort();
+            let joined = slugs
+                .iter()
+                .map(|s| format!("`{s}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!("- **{cat}** ({}): {joined}", slugs.len()));
+        }
+    }
+    for (cat, mut slugs) in grouped {
+        if slugs.is_empty() {
+            continue;
+        }
+        slugs.sort();
+        let joined = slugs
+            .iter()
+            .map(|s| format!("`{s}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("- **{cat}** ({}): {joined}", slugs.len()));
+    }
+
+    lines.join("\n")
+}
+
+pub(crate) fn build_agent_system_prompt(
     state: &DesktopState,
     ws: &Workspace,
     host_env: &str,
@@ -1429,14 +1518,16 @@ fn build_agent_system_prompt(
             "  4. For any target, project, script, or workspace task, NEVER stop halfway after writing a script, stating a plan, or spawning background subagents—immediately execute and keep progressing until JEV-verified completion or all high-priority surfaces are exhausted.\n\
                5. Whenever you invoke any tool, first write one crisp sentence in the user's language (using backticks around filenames or commands) explaining what you are about to check, run, or edit.\n\
                6. **Active Handler Arsenal Inventory & Progressive Efficiency (MANDATORY)**:\n\
-                  - **All Enabled MCP Servers** (call direct tools `mcp__kali_mcp__*`/`mcp__cyberchef__*`/`cve_*`/`kb_*`/`container_*` OR call ANY server via `mcp_call_server`): {}\n\
+                  - **All Enabled MCP Servers** (call direct tools `mcp__kali_mcp__*`/`mcp__cyberchef__*`/`cve_*`/`kb_*`/`container_*` OR call ANY server via `mcp_call_server`; stateful external MCPs like `pwndbg-mcp`/`ghidra-reva-mcp`/`re-mcp` keep persistent live sessions across tool calls — e.g. `pwndbg-mcp`: `load_executable` -> `breakpoint_set` -> `debug_run` -> `registers`/`telescope`/`vmmap`): {}\n\
                   - **Docker Workbench**: {}\n\
                   - **Ready Kali CLI Tools**: [{}]\n\
-                  - **Skills & Knowledge Base**: Mount domain playbooks on demand with `Skill` (e.g. web/sqli/ssrf/jwt/pwn/crypto/forensics/ai-security) and ALWAYS query `kb_search` / `memory_search` for prior writeups & recipes before brute-forcing!\n\
+                  - **Skills & Knowledge Base**: When tackling RE, Pwn, Web, Mobile, Crypto, or Forensics tasks, ALWAYS load 1–2 matching playbooks via `Skill(slug)` using exact slugs from the Installed Skills Catalog below BEFORE writing analysis/exploit scripts (e.g. `re-triage-static-dynamic`, `re-unpack-antidebug`, `re-crypto-algo-recovery`, `pwn-env-triage-patch`, `pwn-stack-rop-ret2libc`, `pwn-fmtstr-exploitation`), and query `kb_search` with short precise keywords + optional `category` (`01-Web`, `02-Pwn`, `03-Reverse`, `07-Mobile`) / `memory_search` before brute-forcing!\n\
+                  - **Read Actual Code & Fast Discovery**: NEVER guess third-party library internals (`node_modules`, Python site-packages, vendor crates) from memory—directly read the dependency's implementation file. NEVER run `find /` across the root filesystem (stalls on WSL `/mnt/*`); inspect `/proc/<pid>/cwd`, workspace paths, or targeted directories.\n\
                   - **NO Single-Request Loops**: NEVER call `kali_http_request` >3–4 times in a row; write ONE compact Python batch script in `scratch/` and run it once, or use `start_background_task` for >20s scans.\n\
                7. **Specialist & External CLI Subagents**: When using `spawn_agent_lane`, `delegate_to_worker`, or `dispatch_swarm_legion`, choose the best fit from: {}.\n\
                8. **Dual-Channel Capabilities & Findings (`report_capability` / `report_finding`)**: Whenever you confirm a real capability or verified finding, call `report_capability` or `report_finding` ONCE per distinct item with a real `evidence_path` under `artifacts/`.\n\
-               9. **Path Hygiene**: Check the L2 Capabilities Backpack and Workspace Artifact Index BEFORE reading files again.\n{}",
+               9. **Shared Research Graph Canvas (`canvas_upsert_node` / `canvas_group_nodes`)**: Use the shared canvas flexibly as your live thinking & evidence map—never spam trivial shell steps, but DO record high-signal milestones, local call subgraphs, dual symbol names (`original_name` + `semantic_name`), raw vs. cleaned code (`raw_pseudocode` + `cleaned_code` + `raw_asm`), extracted crypto constants/tables (`extracted_data`), and multi-hop exploit primitive chains (`parent_ids` + `edge_label` like `calls`, `decrypts`, `enables`, `verifies`). When a related cluster is understood, converge it into a collapsible macro node via `canvas_group_nodes`.\n\\
+               10. **Path Hygiene**: Check the L2 Capabilities Backpack and Workspace Artifact Index BEFORE reading files again.\n{}{}",
             if mcp_inventory_summary.is_empty() {
                 "builtin MCPs".to_string()
             } else {
@@ -1445,7 +1536,17 @@ fn build_agent_system_prompt(
             docker_summary,
             ready_tools_summary.join(", "),
             installed_cli_summary,
-            mode_orchestration_rule
+            mode_orchestration_rule,
+            {
+                let skill_catalog_summary = build_compact_skill_catalog_summary(state);
+                if skill_catalog_summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n### Installed Skills Catalog (call `Skill(slug)` on demand)\n{skill_catalog_summary}\n"
+                    )
+                }
+            }
         ));
     } else {
         prompt.push_str(
@@ -1490,6 +1591,59 @@ pub(crate) fn extract_xml_tool_calls(text: &str) -> (Vec<ParsedToolCall>, String
     }
     cleaned.push_str(rest);
     (calls, cleaned.trim().to_string())
+}
+
+pub(crate) fn is_path_inside_workspace(target: &Path, ws_root: &Path) -> bool {
+    fn lexically_normalize(p: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                    if can_pop {
+                        out.pop();
+                    }
+                }
+                Component::Normal(s) => out.push(s),
+            }
+        }
+        out
+    }
+
+    let norm_target = lexically_normalize(target);
+    let norm_root = lexically_normalize(ws_root);
+
+    if cfg!(windows) {
+        let canonical_win = |p: &Path| -> String {
+            let s = p.to_string_lossy().replace('/', "\\");
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+            let trimmed = s.trim_end_matches('\\');
+            if trimmed.ends_with(':') {
+                format!("{trimmed}\\").to_ascii_lowercase()
+            } else {
+                trimmed.to_ascii_lowercase()
+            }
+        };
+        let t = canonical_win(&norm_target);
+        let r = canonical_win(&norm_root);
+        if r.is_empty() {
+            return false;
+        }
+        if t == r {
+            return true;
+        }
+        let prefix = if r.ends_with('\\') {
+            r
+        } else {
+            format!("{r}\\")
+        };
+        t.starts_with(&prefix)
+    } else {
+        norm_target.starts_with(&norm_root)
+    }
 }
 
 fn resolve_workspace_file_path(
@@ -2258,7 +2412,7 @@ pub(crate) async fn execute_agent_tool(
                 .unwrap_or("");
             let content = args.get("content").and_then(Value::as_str).unwrap_or("");
             let target_path = resolve_workspace_file_path(ws, raw_path, &cfg.shell.wsl_distro);
-            if !target_path.starts_with(ws.root()) {
+            if !is_path_inside_workspace(&target_path, ws.root()) {
                 if let Err(denied) = state
                     .request_tool_permission(
                         run_id,
@@ -2328,12 +2482,57 @@ pub(crate) async fn execute_agent_tool(
             let raw_path = args
                 .get("file_path")
                 .or_else(|| args.get("path"))
+                .or_else(|| args.get("target_file"))
+                .or_else(|| args.get("filename"))
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .unwrap_or("")
+                .trim();
+            if raw_path.is_empty() {
+                let msg = "Edit failed: missing required parameter 'file_path'".to_string();
+                let item = StepStreamItem {
+                    id: call.id.clone(),
+                    kind: "write_file".to_string(),
+                    title: "精确编辑失败: 缺少 file_path".to_string(),
+                    detail: msg.clone(),
+                    status: Some("error".to_string()),
+                    output_preview: Some(msg.clone()),
+                    exit_code: Some(1),
+                    verdict_status: None,
+                    evidence_path: None,
+                    elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                };
+                return (msg, item);
+            }
             let old_s = args.get("old_string").and_then(Value::as_str).unwrap_or("");
             let new_s = args.get("new_string").and_then(Value::as_str).unwrap_or("");
             let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
             let target_path = resolve_workspace_file_path(ws, raw_path, &cfg.shell.wsl_distro);
+            if !is_path_inside_workspace(&target_path, ws.root()) {
+                if let Err(denied) = state
+                    .request_tool_permission(
+                        run_id,
+                        &call.name,
+                        "write_outside_ws",
+                        &target_path.display().to_string(),
+                        "编辑工作区目录之外的文件需要人工确认",
+                    )
+                    .await
+                {
+                    let item = StepStreamItem {
+                        id: call.id.clone(),
+                        kind: "guard".to_string(),
+                        title: format!("拒绝编辑越界文件: {raw_path}"),
+                        detail: denied.clone(),
+                        status: Some("blocked".to_string()),
+                        output_preview: Some(denied.clone()),
+                        exit_code: Some(1),
+                        verdict_status: None,
+                        evidence_path: None,
+                        elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                    };
+                    return (denied, item);
+                }
+            }
             match fs::read_to_string(&target_path) {
                 Ok(text) => {
                     if old_s.is_empty() || !text.contains(old_s) {
@@ -2557,21 +2756,64 @@ pub(crate) async fn execute_agent_tool(
                     };
                     (body, item)
                 }
-                None => (
-                    format!("Skill `{slug}` not found in builtin or user skills."),
-                    StepStreamItem {
-                        id: call.id.clone(),
-                        kind: "knowledge".to_string(),
-                        title: format!("技能未找到: {slug}"),
-                        detail: "not found".to_string(),
-                        status: Some("error".to_string()),
-                        output_preview: None,
-                        exit_code: Some(1),
-                        verdict_status: None,
-                        evidence_path: None,
-                        elapsed_ms: Some(started.elapsed().as_millis() as u64),
-                    },
-                ),
+                None => {
+                    let query_low = slug.to_ascii_lowercase();
+                    let catalog = state.list_builtin_skill_catalog();
+                    let mut suggestions: Vec<String> = Vec::new();
+                    let push_matches = |needle: &str, out: &mut Vec<String>| {
+                        if needle.is_empty() {
+                            return;
+                        }
+                        for item in &catalog {
+                            if !item.installed || !item.enabled {
+                                continue;
+                            }
+                            let hit = item.slug.to_ascii_lowercase().contains(needle)
+                                || item.category.to_ascii_lowercase().contains(needle)
+                                || item
+                                    .triggers
+                                    .iter()
+                                    .any(|t| t.to_ascii_lowercase().contains(needle));
+                            if hit && !out.contains(&item.slug) {
+                                out.push(item.slug.clone());
+                                if out.len() >= 6 {
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    push_matches(&query_low, &mut suggestions);
+                    if suggestions.is_empty() {
+                        for tok in query_low.split(|c: char| c == '-' || c == '_' || c.is_whitespace()) {
+                            if tok.len() >= 2 && suggestions.len() < 6 {
+                                push_matches(tok, &mut suggestions);
+                            }
+                        }
+                    }
+                    let msg = if suggestions.is_empty() {
+                        format!("Skill `{slug}` not found in builtin or user skills.")
+                    } else {
+                        format!(
+                            "Skill `{slug}` not found in builtin or user skills. Did you mean: {}",
+                            suggestions.join(", ")
+                        )
+                    };
+                    (
+                        msg,
+                        StepStreamItem {
+                            id: call.id.clone(),
+                            kind: "knowledge".to_string(),
+                            title: format!("技能未找到: {slug}"),
+                            detail: "not found".to_string(),
+                            status: Some("error".to_string()),
+                            output_preview: None,
+                            exit_code: Some(1),
+                            verdict_status: None,
+                            evidence_path: None,
+                            elapsed_ms: Some(started.elapsed().as_millis() as u64),
+                        },
+                    )
+                }
             }
         }
         "kb_list_tree" => {
@@ -3334,42 +3576,25 @@ pub(crate) async fn execute_agent_tool(
                                 (out_txt, item)
                             } else {
                                 let wd = state.config_path.parent().filter(|p| !p.as_os_str().is_empty());
-                                match handler_mcp::McpHub::connect_from_configs(
-                                    std::slice::from_ref(&scfg),
-                                    cfg.runtime.mode,
-                                    mcp_timeout,
-                                    wd,
-                                )
-                                .await
+                                let art_dir = ws.artifacts_dir();
+                                let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
+                                match state
+                                    .call_persistent_mcp_tool(
+                                        &scfg,
+                                        cfg.runtime.mode,
+                                        mcp_timeout,
+                                        wd,
+                                        action,
+                                        tool_name,
+                                        tool_args,
+                                        run_id,
+                                        &call.id,
+                                        &art_dir,
+                                        handler_mcp::GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+                                    )
+                                    .await
                                 {
-                                    Ok(hub) => {
-                                        let (is_err, out_txt) = if action == "list_tools" {
-                                            let list: Vec<_> = hub
-                                                .list_tools()
-                                                .into_iter()
-                                                .map(|t| json!({"name": t.tool_name, "description": t.description}))
-                                                .collect();
-                                            (false, serde_json::to_string_pretty(&list).unwrap_or_default())
-                                        } else {
-                                            let qualified = format!("{}:{tool_name}", scfg.name);
-                                            let art_dir = ws.artifacts_dir();
-                                            let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
-                                            match hub
-                                                .call_tool(
-                                                    &qualified,
-                                                    tool_args,
-                                                    run_id,
-                                                    &call.id,
-                                                    &art_dir,
-                                                    handler_mcp::GLOBAL_MCP_CAPTURE_GUARD_BYTES,
-                                                )
-                                                .await
-                                            {
-                                                Ok(out) => (out.is_error, out.inline_text),
-                                                Err(e) => (true, format!("MCP call failed: {e}")),
-                                            }
-                                        };
-                                        let _ = hub.shutdown_all().await;
+                                    Ok((is_err, out_txt)) => {
                                         let elapsed = started.elapsed().as_millis() as i64;
                                         if let Ok(gs) = GraphStore::open(&state.orchestration_db_path()) {
                                             let _ = gs.record_mcp_call_log(
@@ -3401,11 +3626,11 @@ pub(crate) async fn execute_agent_tool(
                                         (out_txt, item)
                                     }
                                     Err(e) => {
-                                        let err_s = format!("MCP server `{server_name}` connect failed: {e}");
+                                        let err_s = format!("MCP server `{server_name}` call failed: {e}");
                                         let item = StepStreamItem {
                                             id: call.id.clone(),
                                             kind: format!("mcp:{server_name}"),
-                                            title: format!("MCP[{server_name}] 连接失败"),
+                                            title: format!("MCP[{server_name}] 调用失败"),
                                             detail: err_s.clone(),
                                             status: Some("error".to_string()),
                                             output_preview: Some(err_s.clone()),
@@ -3451,42 +3676,25 @@ pub(crate) async fn execute_agent_tool(
                     offline_safe: true,
                 };
                 let wd = state.config_path.parent().filter(|p| !p.as_os_str().is_empty());
-                match handler_mcp::McpHub::connect_from_configs(
-                    std::slice::from_ref(&scfg),
-                    cfg.runtime.mode,
-                    r.startup_timeout_secs.clamp(15, 120) as u64,
-                    wd,
-                )
-                .await
+                let art_dir = ws.artifacts_dir();
+                let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
+                match state
+                    .call_persistent_mcp_tool(
+                        &scfg,
+                        cfg.runtime.mode,
+                        r.startup_timeout_secs.clamp(15, 120) as u64,
+                        wd,
+                        action,
+                        tool_name,
+                        tool_args,
+                        run_id,
+                        &call.id,
+                        &art_dir,
+                        handler_mcp::GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+                    )
+                    .await
                 {
-                    Ok(hub) => {
-                        let (is_err, out_txt) = if action == "list_tools" {
-                            let list: Vec<_> = hub
-                                .list_tools()
-                                .into_iter()
-                                .map(|t| json!({"name": t.tool_name, "description": t.description}))
-                                .collect();
-                            (false, serde_json::to_string_pretty(&list).unwrap_or_default())
-                        } else {
-                            let qualified = format!("{}:{tool_name}", scfg.name);
-                            let art_dir = ws.artifacts_dir();
-                            let _ = fs::create_dir_all(ws.run_artifacts_dir(run_id));
-                            match hub
-                                .call_tool(
-                                    &qualified,
-                                    tool_args,
-                                    run_id,
-                                    &call.id,
-                                    &art_dir,
-                                    handler_mcp::GLOBAL_MCP_CAPTURE_GUARD_BYTES,
-                                )
-                                .await
-                            {
-                                Ok(out) => (out.is_error, out.inline_text),
-                                Err(e) => (true, format!("MCP call failed: {e}")),
-                            }
-                        };
-                        let _ = hub.shutdown_all().await;
+                    Ok((is_err, out_txt)) => {
                         let item = StepStreamItem {
                             id: call.id.clone(),
                             kind: format!("mcp:{server_name}"),
@@ -3502,11 +3710,11 @@ pub(crate) async fn execute_agent_tool(
                         (out_txt, item)
                     }
                     Err(e) => {
-                        let err_s = format!("MCP server `{server_name}` connect failed: {e}");
+                        let err_s = format!("MCP server `{server_name}` call failed: {e}");
                         let item = StepStreamItem {
                             id: call.id.clone(),
                             kind: format!("mcp:{server_name}"),
-                            title: format!("MCP[{server_name}] 连接失败"),
+                            title: format!("MCP[{server_name}] 调用失败"),
                             detail: err_s.clone(),
                             status: Some("error".to_string()),
                             output_preview: Some(err_s.clone()),
@@ -4083,6 +4291,62 @@ pub(crate) struct StreamTurnOutput {
     pub(crate) content: String,
     pub(crate) thinking: String,
     pub(crate) tool_calls: Vec<ParsedToolCall>,
+    pub(crate) finish_reason: Option<String>,
+}
+
+pub(crate) fn build_chat_completions_payload(
+    target: &ResolvedLlmTarget,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+) -> Value {
+    let mut payload_val = json!({
+        "model": target.model,
+        "messages": messages,
+        "stream": true,
+    });
+    if let Some(limit) = target.max_output_tokens.filter(|&n| n > 0) {
+        payload_val["max_tokens"] = json!(limit);
+    }
+    if let Some(t) = tools {
+        if !t.is_empty() {
+            payload_val["tools"] = Value::Array(t.to_vec());
+            payload_val["tool_choice"] = Value::String("auto".to_string());
+        }
+    }
+    payload_val
+}
+
+pub(crate) fn is_transient_stream_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    if low.contains("http 400")
+        || low.contains("http 401")
+        || low.contains("http 403")
+        || low.contains("http 404")
+        || low.contains("http 422")
+    {
+        return false;
+    }
+    [
+        "读取响应流失败",
+        "响应流空闲超时",
+        "请求头超时",
+        "无法连接到",
+        "error decoding response body",
+        "unexpected eof",
+        "connection reset",
+        "broken pipe",
+        "timed out",
+        "http 429",
+        "http 500",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 520",
+        "http 522",
+        "http 524",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
 }
 
 pub(crate) async fn call_openai_compat_stream<FT>(
@@ -4099,46 +4363,140 @@ pub(crate) async fn call_openai_compat_stream<FT>(
 where
     FT: FnMut(TaskStreamEvent) + Send,
 {
-    let mut payload_val = json!({
-        "model": target.model,
-        "messages": messages,
-        "stream": true,
-        "max_tokens": target.max_output_tokens,
-    });
-    if let Some(t) = tools {
-        if !t.is_empty() {
-            payload_val["tools"] = Value::Array(t.to_vec());
-            payload_val["tool_choice"] = Value::String("auto".to_string());
+    const MAX_TRANSIENT_RETRIES: usize = 3;
+    const BACKOFF_SECS: [u64; 3] = [2, 5, 10];
+
+    for retry in 0..=MAX_TRANSIENT_RETRIES {
+        match call_openai_compat_stream_once(
+            http,
+            target,
+            messages,
+            tools,
+            masker_opt.clone(),
+            run_id,
+            task_started,
+            cancel,
+            on_stream_event,
+        )
+        .await
+        {
+            Ok(out) => return Ok(out),
+            Err(err)
+                if retry < MAX_TRANSIENT_RETRIES
+                    && is_transient_stream_error(&err)
+                    && !cancel.is_cancelled() =>
+            {
+                let delay_secs = BACKOFF_SECS[retry];
+                on_stream_event(TaskStreamEvent::narration(
+                    run_id,
+                    format!(
+                        "⚠️ 上游连接/流短暂中断（{}），{}s 后自动重试（{}/{}）...",
+                        truncate_preview(&err, 80),
+                        delay_secs,
+                        retry + 1,
+                        MAX_TRANSIENT_RETRIES
+                    ),
+                ));
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Ok(StreamTurnOutput {
+                            content: String::new(),
+                            thinking: String::new(),
+                            tool_calls: Vec::new(),
+                            finish_reason: None,
+                        });
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
 
-    let mut mask_session = masker_opt.as_ref().map(|m| m.new_session());
-    if let Some(ref mut sess) = mask_session {
-        sess.mask_json_value(&mut payload_val);
-    }
+    Err("上游流式调用重试耗尽".to_string())
+}
 
+async fn call_openai_compat_stream_once<FT>(
+    http: &reqwest::Client,
+    target: &ResolvedLlmTarget,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    masker_opt: Option<handler_gateway::PrivacyMasker>,
+    run_id: &str,
+    task_started: Instant,
+    cancel: &CancellationToken,
+    on_stream_event: &mut FT,
+) -> Result<StreamTurnOutput, String>
+where
+    FT: FnMut(TaskStreamEvent) + Send,
+{
     let url = format!("{}/chat/completions", target.base_url);
-    let mut req = http.post(&url).json(&payload_val);
-    if !target.api_key.trim().is_empty() && target.api_key.trim() != "local-no-key" {
-        req = req.bearer_auth(target.api_key.trim());
-    }
+    let mut mask_session = None;
+    let mut resp_opt = None;
 
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => {
-            return Ok(StreamTurnOutput {
-                content: String::new(),
-                thinking: String::new(),
-                tool_calls: Vec::new(),
-            });
+    for attempt in 0..2 {
+        let mut payload_val = build_chat_completions_payload(target, messages, tools);
+        if attempt == 1 {
+            payload_val["max_tokens"] = json!(16384);
         }
-        res = req.send() => res.map_err(|e| format!("无法连接到 {} ({url})：{e}", target.provider_id))?,
-    };
 
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {} from {}: {}", status.as_u16(), url, body));
+        let mut sess_opt = masker_opt.as_ref().map(|m| m.new_session());
+        if let Some(ref mut sess) = sess_opt {
+            sess.mask_json_value(&mut payload_val);
+        }
+
+        let mut req = http.post(&url).json(&payload_val);
+        if !target.api_key.trim().is_empty() && target.api_key.trim() != "local-no-key" {
+            req = req.bearer_auth(target.api_key.trim());
+        }
+        if target.base_url.to_ascii_lowercase().contains("opencode.ai") {
+            let sid = if run_id.trim().is_empty() {
+                "handler-opencode-session"
+            } else {
+                run_id.trim()
+            };
+            req = req.header("x-opencode-session", sid);
+        }
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Ok(StreamTurnOutput {
+                    content: String::new(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: None,
+                });
+            }
+            res = tokio::time::timeout(Duration::from_secs(180), req.send()) => match res {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => return Err(format!("无法连接到 {} ({url})：{e}", target.provider_id)),
+                Err(_) => return Err("请求头超时（180s 无响应）".to_string()),
+            },
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = tokio::time::timeout(Duration::from_secs(30), resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            if attempt == 0
+                && status == reqwest::StatusCode::BAD_REQUEST
+                && target.max_output_tokens.is_none()
+                && body.to_ascii_lowercase().contains("max_tokens")
+            {
+                continue;
+            }
+            return Err(format!("HTTP {} from {}: {}", status.as_u16(), url, body));
+        }
+
+        mask_session = sess_opt;
+        resp_opt = Some(resp);
+        break;
     }
+
+    let resp = resp_opt.ok_or_else(|| format!("无法从 {} ({url}) 获取有效响应", target.provider_id))?;
 
     let content_type = resp
         .headers()
@@ -4148,7 +4506,10 @@ where
         .to_ascii_lowercase();
 
     if !content_type.contains("event-stream") {
-        let raw_body = resp.text().await.map_err(|e| e.to_string())?;
+        let raw_body = tokio::time::timeout(Duration::from_secs(180), resp.text())
+            .await
+            .map_err(|_| "响应流空闲超时（180s 无响应体）".to_string())?
+            .map_err(|e| format!("读取响应流失败: {e}"))?;
         if let Ok(parsed) = serde_json::from_str::<Value>(&raw_body) {
             return Ok(parse_non_stream_response(
                 &parsed,
@@ -4173,6 +4534,7 @@ where
     let mut full_thinking = String::new();
     let mut think_splitter = IncrementalThinkSplitter::default();
     let mut tool_acc: Vec<(String, String, String)> = Vec::new();
+    let mut finish_reason: Option<String> = None;
     let mut resp = resp;
 
     loop {
@@ -4181,7 +4543,11 @@ where
                 // Preserve any partial thinking/content already streamed before interruption.
                 break;
             }
-            c = resp.chunk() => c.map_err(|e| format!("读取响应流失败: {e}"))?,
+            c = tokio::time::timeout(Duration::from_secs(120), resp.chunk()) => match c {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(e)) => return Err(format!("读取响应流失败: {e}")),
+                Err(_) => return Err("响应流空闲超时（120s 无新分片）".to_string()),
+            },
         };
         let Some(bytes) = next_chunk else {
             break;
@@ -4199,6 +4565,7 @@ where
                 &mut full_thinking,
                 &mut full_content,
                 &mut tool_acc,
+                &mut finish_reason,
                 run_id,
                 task_started,
                 on_stream_event,
@@ -4214,6 +4581,7 @@ where
             &mut full_thinking,
             &mut full_content,
             &mut tool_acc,
+            &mut finish_reason,
             run_id,
             task_started,
             on_stream_event,
@@ -4252,6 +4620,7 @@ where
         content: full_content,
         thinking: full_thinking,
         tool_calls: calls,
+        finish_reason,
     })
 }
 
@@ -4262,6 +4631,7 @@ fn process_sse_line<FT>(
     full_thinking: &mut String,
     full_content: &mut String,
     tool_acc: &mut Vec<(String, String, String)>,
+    finish_reason: &mut Option<String>,
     run_id: &str,
     task_started: Instant,
     on_stream_event: &mut FT,
@@ -4285,6 +4655,11 @@ fn process_sse_line<FT>(
     let Some(choice) = val.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else {
         return;
     };
+    if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+        if !fr.trim().is_empty() {
+            *finish_reason = Some(fr.trim().to_string());
+        }
+    }
     let delta = choice.get("delta").unwrap_or(&Value::Null);
 
     if let Some(reason_chunk) = delta
@@ -4355,7 +4730,7 @@ fn process_sse_line<FT>(
     }
 }
 
-fn parse_sse_text_buffer<FT>(
+pub(crate) fn parse_sse_text_buffer<FT>(
     raw: &str,
     mask_session: Option<&handler_gateway::MaskingSession>,
     run_id: &str,
@@ -4369,6 +4744,7 @@ where
     let mut full_thinking = String::new();
     let mut full_content = String::new();
     let mut tool_acc = Vec::new();
+    let mut finish_reason = None;
     for line in raw.lines() {
         process_sse_line(
             line,
@@ -4377,6 +4753,7 @@ where
             &mut full_thinking,
             &mut full_content,
             &mut tool_acc,
+            &mut finish_reason,
             run_id,
             task_started,
             on_stream_event,
@@ -4412,10 +4789,11 @@ where
         content: full_content,
         thinking: full_thinking,
         tool_calls: calls,
+        finish_reason,
     }
 }
 
-fn parse_non_stream_response<FT>(
+pub(crate) fn parse_non_stream_response<FT>(
     parsed: &Value,
     mask_session: Option<&handler_gateway::MaskingSession>,
     run_id: &str,
@@ -4425,10 +4803,17 @@ fn parse_non_stream_response<FT>(
 where
     FT: FnMut(TaskStreamEvent) + Send,
 {
-    let msg = parsed
+    let choice = parsed
         .get("choices")
         .and_then(Value::as_array)
-        .and_then(|a| a.first())
+        .and_then(|a| a.first());
+    let finish_reason = choice
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let msg = choice
         .and_then(|c| c.get("message"))
         .unwrap_or(&Value::Null);
 
@@ -4506,6 +4891,7 @@ where
         content,
         thinking,
         tool_calls: calls,
+        finish_reason,
     }
 }
 
@@ -4737,7 +5123,8 @@ where
     }
 
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(cfg.runtime.default_timeout_secs.max(300)))
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
         .build()?;
 
     let all_runtime_tools = build_runtime_tools_schema(state);
@@ -4768,6 +5155,8 @@ where
                             | "record_wp_step"
                             | "report_capability"
                             | "report_finding"
+                            | "canvas_upsert_node"
+                            | "canvas_group_nodes"
                             | "mcp_discover_tools"
                             | "mcp_call_server"
                             | "cve_lookup"
@@ -4810,8 +5199,8 @@ where
         _ => match effort {
             ReasoningEffort::Low => 12,
             ReasoningEffort::Medium => 24,
-            ReasoningEffort::High => 40,
-            ReasoningEffort::XHigh => 60,
+            ReasoningEffort::High => 48,
+            ReasoningEffort::XHigh => 64,
             ReasoningEffort::Max => 80,
         },
     };
@@ -4822,6 +5211,7 @@ where
     let mut final_content = String::new();
     let mut group_idx = 0usize;
     let mut nudge_count = 0usize;
+    let mut length_nudges = 0usize;
     let mut stall_count = 0usize;
     let mut last_probe_sig = String::new();
     let mut swarm_legion_ran = false;
@@ -4832,6 +5222,15 @@ where
     let mut solo_delegation_nudges = 0usize;
     let mut seen_graph_stages: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen_graph_stages.insert(core_state.phase.clone());
+    let mut captured_flags: std::collections::HashSet<String> = core_state
+        .confirmed_anchors
+        .iter()
+        .filter_map(|a| {
+            a.title
+                .strip_prefix("Flag: ")
+                .map(|s| s.trim().to_ascii_lowercase())
+        })
+        .collect();
     let mut wp_step_index = {
         let g = store.lock().await;
         g.next_execution_step_seq(run_id).unwrap_or(1).max(1) as usize
@@ -4870,6 +5269,7 @@ where
         Some(Arc::clone(store)),
     );
     let mut lane_wait_nudges = 0usize;
+    let mut budget_warned = false;
 
     for iter in 0..max_iters {
         let prev_delegation_count = delegation_count;
@@ -4974,7 +5374,7 @@ where
                     &target,
                     &messages,
                     None,
-                    masker_opt,
+                    masker_opt.clone(),
                     run_id,
                     task_started,
                     cancel,
@@ -5112,7 +5512,7 @@ where
             continue;
         }
 
-        if calls.is_empty() || !use_tools || iter + 1 >= max_iters {
+        if calls.is_empty() || !use_tools {
             let candidate_content = if cleaned_content.is_empty() {
                 turn_res.content.clone()
             } else {
@@ -5225,6 +5625,43 @@ where
                 continue;
             }
 
+            // Max-Tokens Truncation Recovery Guard: NEVER silently accept a half-written monologue truncated by max_tokens!
+            if use_tools
+                && calls.is_empty()
+                && turn_res.finish_reason.as_deref() == Some("length")
+                && iter + 1 < max_iters
+                && !cancel.is_cancelled()
+                && length_nudges < 3
+            {
+                length_nudges += 1;
+                let source_text = if candidate_content.trim().is_empty() {
+                    &turn_res.thinking
+                } else {
+                    &candidate_content
+                };
+                let char_len = source_text.chars().count();
+                let compact_tail: String = if char_len > 1000 {
+                    source_text.chars().skip(char_len - 1000).collect()
+                } else {
+                    source_text.clone()
+                };
+                on_stream_event(TaskStreamEvent::narration(
+                    run_id,
+                    format!(
+                        "输出触发 max_tokens 截断（第 {length_nudges} 次自动续推）：收束推理并转入工具实证..."
+                    ),
+                ));
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": format!("...[truncated prior draft]\n{compact_tail}"),
+                }));
+                messages.push(json!({
+                    "role": "user",
+                    "content": "你上一轮输出因触及 max_tokens 被截断（finish_reason=length），且未调用任何工具。请停止冗长的脑内推演，立即调用工具直接读取目标关键依赖/二进制源码或运行短脚本实测验证假设！",
+                }));
+                continue;
+            }
+
             // Anti-Premature-Stop Guard (CyberStrike autonomous loop)
             let unexecuted = core_state.unexecuted_scripts();
             if use_tools
@@ -5264,26 +5701,126 @@ where
 
             // JEV Trigger ③: Completion check if flag was detected in final answer
             if let Some(flag_found) = detect_flag_candidate(&candidate_content) {
-                let art_dir = ws.run_artifacts_dir(run_id);
-                let _ = fs::create_dir_all(&art_dir);
-                let flag_ev = art_dir.join("captured_flag.txt");
-                let _ = fs::write(&flag_ev, &flag_found);
-                let _ = run_jev_finding_validation(
-                    state,
-                    ws,
-                    store,
-                    run_id,
-                    &milestone_id,
-                    &cfg,
-                    &format!("Captured target flag: {flag_found}"),
-                    "agent_final_verification",
-                    &candidate_content,
-                    &flag_ev.display().to_string(),
-                )
-                .await;
+                let flag_norm = flag_found.trim().to_ascii_lowercase();
+                if !flag_norm.is_empty() && !captured_flags.contains(&flag_norm) {
+                    let art_dir = ws.run_artifacts_dir(run_id);
+                    let _ = fs::create_dir_all(&art_dir);
+                    let flag_ev = art_dir.join("captured_flag.txt");
+                    let _ = fs::write(&flag_ev, &flag_found);
+                    if let Some(Verdict::Confirmed { .. }) = run_jev_finding_validation(
+                        state,
+                        ws,
+                        store,
+                        run_id,
+                        &milestone_id,
+                        &cfg,
+                        &format!("Captured target flag: {flag_found}"),
+                        "agent_final_verification",
+                        &candidate_content,
+                        &flag_ev.display().to_string(),
+                    )
+                    .await
+                    {
+                        captured_flags.insert(flag_norm);
+                    }
+                }
             }
 
             final_content = candidate_content;
+            break;
+        }
+
+        if iter + 1 >= max_iters {
+            let candidate_content = if cleaned_content.is_empty() {
+                turn_res.content.clone()
+            } else {
+                cleaned_content.clone()
+            };
+            if cancel.is_cancelled() {
+                final_content = candidate_content;
+                break;
+            }
+            on_stream_event(TaskStreamEvent::narration(
+                run_id,
+                format!("达到最大推理步数上限（{max_iters} 轮），正在汇总已验证成果并生成完整报告..."),
+            ));
+            if !candidate_content.trim().is_empty() {
+                messages.push(json!({
+                    "role": "assistant",
+                    "content": candidate_content,
+                }));
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": "已达到本轮最大工具调用步数上限，请停止调用工具，立即基于前述真实工具输出与已生成的脚本/工件，输出完整、结构化的最终报告（明确给出已还原的漏洞链或逆向算法、精确 Flag、复现脚本路径、核心证据路径及剩余待验证点）。",
+            }));
+            let synthesized = match call_openai_compat_stream(
+                &http,
+                &target,
+                &messages,
+                None,
+                masker_opt,
+                run_id,
+                task_started,
+                cancel,
+                on_stream_event,
+            )
+            .await
+            {
+                Ok(wrap_out) => {
+                    if !wrap_out.thinking.trim().is_empty() {
+                        if !combined_thinking.is_empty() {
+                            combined_thinking.push('\n');
+                        }
+                        combined_thinking.push_str(&wrap_out.thinking);
+                        timeline_entries.push(json!({
+                            "kind": "thought",
+                            "text": wrap_out.thinking,
+                            "elapsed_ms": task_started.elapsed().as_millis() as u64,
+                        }));
+                    }
+                    let (_, cleaned_wrap) = extract_xml_tool_calls(&wrap_out.content);
+                    let chosen = if cleaned_wrap.trim().is_empty() {
+                        wrap_out.content
+                    } else {
+                        cleaned_wrap
+                    };
+                    if chosen.trim().is_empty() {
+                        candidate_content
+                    } else {
+                        chosen
+                    }
+                }
+                Err(_) => candidate_content,
+            };
+
+            if let Some(flag_found) = detect_flag_candidate(&synthesized) {
+                let flag_norm = flag_found.trim().to_ascii_lowercase();
+                if !flag_norm.is_empty() && !captured_flags.contains(&flag_norm) {
+                    let art_dir = ws.run_artifacts_dir(run_id);
+                    let _ = fs::create_dir_all(&art_dir);
+                    let flag_ev = art_dir.join("captured_flag.txt");
+                    let _ = fs::write(&flag_ev, &flag_found);
+                    if let Some(Verdict::Confirmed { .. }) = run_jev_finding_validation(
+                        state,
+                        ws,
+                        store,
+                        run_id,
+                        &milestone_id,
+                        &cfg,
+                        &format!("Captured target flag: {flag_found}"),
+                        "agent_final_verification",
+                        &synthesized,
+                        &flag_ev.display().to_string(),
+                    )
+                    .await
+                    {
+                        captured_flags.insert(flag_norm);
+                    }
+                }
+            }
+
+            final_content = synthesized;
             break;
         }
 
@@ -7172,10 +7709,7 @@ where
                 }
 
                 // Track-A ALWAYS-ON Dual-Channel Auto-Extraction (runs in ALL modes including Turbo!)
-                if !matches!(
-                    call.name.as_str(),
-                    "record_wp_step" | "report_capability" | "report_finding" | "update_core_state"
-                ) {
+                if !is_non_evidence_meta_tool(&call.name) {
                     let tool_label = args_val
                         .get("command")
                         .and_then(Value::as_str)
@@ -7317,57 +7851,68 @@ where
                     }
                 }
 
-                // JEV Trigger ①: Flag / confirmed finding check in real tool output
-                if let Some(flag_hit) = detect_flag_candidate(&tool_output) {
-                    if let Some(evp) = step_item.evidence_path.as_deref() {
-                        if let Some(v) = run_jev_finding_validation(
-                            state,
-                            ws,
-                            store,
-                            run_id,
-                            &milestone_id,
-                            &cfg,
-                            &format!("Tool output matched flag {flag_hit}"),
-                            args_val.get("command").and_then(Value::as_str).unwrap_or(&call.name),
-                            &tool_output,
-                            evp,
-                        )
-                        .await
-                        {
-                            if matches!(v, Verdict::Confirmed { .. }) {
-                                wp_step_index += 1;
-                                steps_in_milestone = 0;
-                                core_state.phase = "jev_validation".to_string();
-                                let mut flag_node = GraphNode::new(
-                                    run_id,
-                                    NodeType::Capability,
-                                    format!("#{wp_step_index} [Flag 捕获] {flag_hit}"),
-                                    format!("已通过 HardGate/JEV 验证：{}", truncate_preview(&step_item.title, 120)),
-                                )
-                                .with_evidence_path(evp);
-                                flag_node.verdict_status = Some(handler_core::VerdictStatus::Confirmed);
-                                let fid = flag_node.id.clone();
-                                {
-                                    let g = store.lock().await;
-                                    if g.insert_node(&flag_node).is_ok() {
-                                        let _ = g.insert_edge(&GraphEdge::new(
-                                            run_id,
-                                            &milestone_id,
-                                            &fid,
-                                            handler_core::EdgeRelation::Produces,
-                                        ));
-                                        prev_milestone_id = Some(milestone_id.clone());
-                                        milestone_id = fid;
+                // JEV Trigger ①: Flag / confirmed finding check in real tool output (deduplicated per normalized flag)
+                if !is_non_evidence_meta_tool(&call.name) {
+                    if let Some(flag_hit) = detect_flag_candidate(&tool_output) {
+                        let flag_norm = flag_hit.trim().to_ascii_lowercase();
+                        if !flag_norm.is_empty() && !captured_flags.contains(&flag_norm) {
+                            let evp_owned = ensure_evidence_file(
+                                ws,
+                                run_id,
+                                step_item.evidence_path.as_deref(),
+                                "flag_capture",
+                                &tool_output,
+                            );
+                            if let Some(v) = run_jev_finding_validation(
+                                state,
+                                ws,
+                                store,
+                                run_id,
+                                &milestone_id,
+                                &cfg,
+                                &format!("Tool output matched flag {flag_hit}"),
+                                args_val.get("command").and_then(Value::as_str).unwrap_or(&call.name),
+                                &tool_output,
+                                &evp_owned,
+                            )
+                            .await
+                            {
+                                if matches!(v, Verdict::Confirmed { .. }) {
+                                    captured_flags.insert(flag_norm);
+                                    wp_step_index += 1;
+                                    steps_in_milestone = 0;
+                                    core_state.phase = "jev_validation".to_string();
+                                    let mut flag_node = GraphNode::new(
+                                        run_id,
+                                        NodeType::Capability,
+                                        format!("#{wp_step_index} [Flag 捕获] {flag_hit}"),
+                                        format!("已通过 HardGate/JEV 验证：{}", truncate_preview(&step_item.title, 120)),
+                                    )
+                                    .with_evidence_path(&evp_owned);
+                                    flag_node.verdict_status = Some(handler_core::VerdictStatus::Confirmed);
+                                    let fid = flag_node.id.clone();
+                                    {
+                                        let g = store.lock().await;
+                                        if g.insert_node(&flag_node).is_ok() {
+                                            let _ = g.insert_edge(&GraphEdge::new(
+                                                run_id,
+                                                &milestone_id,
+                                                &fid,
+                                                handler_core::EdgeRelation::Produces,
+                                            ));
+                                            prev_milestone_id = Some(milestone_id.clone());
+                                            milestone_id = fid;
+                                        }
+                                        let _ = g.upsert_core_state_block(&core_state);
                                     }
-                                    let _ = g.upsert_core_state_block(&core_state);
+                                    core_state.confirmed_anchors.push(StateAnchor {
+                                        node_id: milestone_id.clone(),
+                                        title: format!("Flag: {flag_hit}"),
+                                        summary: truncate_preview(&step_item.title, 100),
+                                        evidence_path: Some(evp_owned),
+                                    });
+                                    let _ = store.lock().await.upsert_core_state_block(&core_state);
                                 }
-                                core_state.confirmed_anchors.push(StateAnchor {
-                                    node_id: milestone_id.clone(),
-                                    title: format!("Flag: {flag_hit}"),
-                                    summary: truncate_preview(&step_item.title, 100),
-                                    evidence_path: Some(evp.to_string()),
-                                });
-                                let _ = store.lock().await.upsert_core_state_block(&core_state);
                             }
                         }
                     }
@@ -7598,6 +8143,13 @@ where
                     }
                 }
             }
+        }
+        if use_tools && !budget_warned && max_iters >= 4 && iter + 2 == max_iters {
+            budget_warned = true;
+            messages.push(json!({
+                "role": "user",
+                "content": "[步数预算提醒] 仅剩最后 2 轮工具调用额度。请优先完成核心验真、用画布节点沉淀关键调用链/原语链，不要开启新的长耗时支线。",
+            }));
         }
     }
 

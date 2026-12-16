@@ -548,6 +548,14 @@ fn v051_default_work_dir_conversation_folder_and_wsl_path_resolution() {
             resolved,
             PathBuf::from(r"\\wsl.localhost\kali-linux\home\alice\handler-work")
         );
+        assert_eq!(
+            resolve_host_path_for_os("/mnt/g/.handler-dev/app/gate.js", "kali-linux"),
+            PathBuf::from(r"G:\.handler-dev\app\gate.js")
+        );
+        assert_eq!(
+            resolve_host_path_for_os("/mnt/c", "kali-linux"),
+            PathBuf::from(r"C:\")
+        );
     } else {
         assert_eq!(resolved, PathBuf::from("/home/alice/handler-work"));
     }

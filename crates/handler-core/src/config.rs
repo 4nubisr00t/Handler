@@ -1187,6 +1187,26 @@ pub fn resolve_host_path_for_os(raw_path: &str, wsl_distro: &str) -> PathBuf {
         return expand_tilde(trimmed);
     }
     if cfg!(windows) && trimmed.starts_with('/') {
+        // Map WSL Windows-drive mounts (`/mnt/g/...` or `/mnt/c`) directly to native Windows paths (`G:\...`)
+        if let Some(after_mnt) = trimmed.strip_prefix("/mnt/") {
+            let bytes = after_mnt.as_bytes();
+            if !bytes.is_empty()
+                && bytes[0].is_ascii_alphabetic()
+                && (bytes.len() == 1 || bytes[1] == b'/')
+            {
+                let drive = (bytes[0] as char).to_ascii_uppercase();
+                let rest = if bytes.len() > 2 {
+                    after_mnt[2..].trim_start_matches('/').replace('/', "\\")
+                } else {
+                    String::new()
+                };
+                return if rest.is_empty() {
+                    PathBuf::from(format!("{drive}:\\"))
+                } else {
+                    PathBuf::from(format!("{drive}:\\{rest}"))
+                };
+            }
+        }
         let distro = if wsl_distro.trim().is_empty() {
             "kali-linux"
         } else {

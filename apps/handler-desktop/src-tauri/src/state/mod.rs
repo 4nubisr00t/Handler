@@ -79,6 +79,11 @@ pub struct BackgroundTaskEntry {
     pub cancel: CancellationToken,
 }
 
+pub struct PersistentMcpEntry {
+    pub fingerprint: String,
+    pub hub: Arc<McpHub>,
+}
+
 /// Shared Tauri v2 desktop state directly backed by Handler's Rust core crates.
 pub struct DesktopState {
     pub config_path: PathBuf,
@@ -120,6 +125,7 @@ pub struct DesktopState {
     pub run_background_tasks: Arc<StdMutex<HashMap<String, Vec<BackgroundTaskEntry>>>>,
     pub pending_user_injections: Arc<StdMutex<HashMap<String, std::collections::VecDeque<InjectedUserMessageDto>>>>,
     pub active_subagent_dispatches: Arc<StdMutex<HashSet<String>>>,
+    pub persistent_mcp_hubs: Arc<Mutex<HashMap<String, PersistentMcpEntry>>>,
 }
 
 
@@ -542,15 +548,16 @@ impl DesktopState {
             skill_import_cancel: Arc::new(StdMutex::new(None)),
             session_jev_guard_modes: Arc::new(StdMutex::new(HashMap::new())),
             shared_http: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(8))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .tcp_keepalive(std::time::Duration::from_secs(30))
                 .pool_idle_timeout(std::time::Duration::from_secs(90))
                 .pool_max_idle_per_host(16)
-                .timeout(std::time::Duration::from_secs(180))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             run_background_tasks: Arc::new(StdMutex::new(HashMap::new())),
             pending_user_injections: Arc::new(StdMutex::new(HashMap::new())),
             active_subagent_dispatches: Arc::new(StdMutex::new(HashSet::new())),
+            persistent_mcp_hubs: Arc::new(Mutex::new(HashMap::new())),
         };
         state.init_mcp_router_on_gateway();
         Ok(state)
@@ -642,6 +649,7 @@ impl DesktopState {
             run_background_tasks: Arc::clone(&self.run_background_tasks),
             pending_user_injections: Arc::clone(&self.pending_user_injections),
             active_subagent_dispatches: Arc::clone(&self.active_subagent_dispatches),
+            persistent_mcp_hubs: Arc::clone(&self.persistent_mcp_hubs),
         }
     }
 

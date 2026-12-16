@@ -28,6 +28,7 @@ pub struct OpenAiCompatClient {
     model: String,
     max_ctx: usize,
     max_output_tokens: usize,
+    session_id: String,
 }
 
 impl OpenAiCompatClient {
@@ -51,6 +52,12 @@ impl OpenAiCompatClient {
             .timeout(Duration::from_secs(timeout_secs.max(1)))
             .build()?;
 
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let session_id = format!("handler-llm-{}-{nanos}", std::process::id());
+
         Ok(Self {
             http,
             base_url,
@@ -58,6 +65,7 @@ impl OpenAiCompatClient {
             model,
             max_ctx,
             max_output_tokens: 2048,
+            session_id,
         })
     }
 
@@ -133,6 +141,9 @@ impl LlmClient for OpenAiCompatClient {
             let mut req = self.http.post(&url).json(payload);
             if !self.api_key.is_empty() {
                 req = req.bearer_auth(&self.api_key);
+            }
+            if self.base_url.to_ascii_lowercase().contains("opencode.ai") {
+                req = req.header("x-opencode-session", &self.session_id);
             }
             req.send()
         };

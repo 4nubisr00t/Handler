@@ -10,15 +10,16 @@ use handler_core::McpServerConfig;
 use handler_gateway::McpRouterDelegate;
 use handler_mcp::{
     resolve_docker_binary, validate_sse_endpoint_origin, AigMcpServer, BuiltinMcpServer,
-    CloudAuditMcpServer, DockerMcpServer, JadxMcpServer, KnowledgeBaseMcpServer, McpHub,
-    OsintMcpServer, SemgrepMcpServer, TrivyMcpServer, GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+    CloudAuditMcpServer, DockerMcpServer, JadxMcpServer, KnowledgeBaseMcpServer, McpError,
+    McpHub, McpResult, McpServerState, OsintMcpServer, SemgrepMcpServer, TrivyMcpServer,
+    GLOBAL_MCP_CAPTURE_GUARD_BYTES,
 };
 use handler_store::{GraphStore, McpCallLogRecord, McpCallStatsRecord, McpServerV2Record};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::arsenal::binary_in_path;
-use super::{lock_or_recover, DesktopState};
+use super::{lock_or_recover, DesktopState, PersistentMcpEntry};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpRouterDiskState {
@@ -1143,35 +1144,32 @@ impl McpRouterDelegate for DesktopMcpRouterDelegate {
                             .parent()
                             .filter(|p| !p.as_os_str().is_empty());
                         let timeout = srv.startup_timeout_secs.clamp(15, 120) as u64;
-                        match McpHub::connect_from_configs(
-                            std::slice::from_ref(&scfg),
-                            mode,
-                            timeout,
-                            wd,
-                        )
-                        .await
+                        let tmp_art = std::env::temp_dir().join("handler-mcp-router");
+                        match self
+                            .state
+                            .call_persistent_mcp_tool(
+                                &scfg,
+                                mode,
+                                timeout,
+                                wd,
+                                "call_tool",
+                                &tool_name,
+                                args,
+                                "router",
+                                "call",
+                                &tmp_art,
+                                GLOBAL_MCP_CAPTURE_GUARD_BYTES,
+                            )
+                            .await
                         {
-                            Ok(hub) => {
-                                let qualified = format!("{}:{tool_name}", scfg.name);
-                                let tmp_art = std::env::temp_dir().join("handler-mcp-router");
-                                let res = hub
-                                    .call_tool(
-                                        &qualified,
-                                        args,
-                                        "router",
-                                        "call",
-                                        &tmp_art,
-                                        GLOBAL_MCP_CAPTURE_GUARD_BYTES,
-                                    )
-                                    .await;
-                                let _ = hub.shutdown_all().await;
-                                match res {
-                                    Ok(out) if !out.is_error => Ok(out.inline_text),
-                                    Ok(out) => Err(out.inline_text),
-                                    Err(e) => Err(e.to_string()),
+                            Ok((is_err, out_txt)) => {
+                                if is_err {
+                                    Err(out_txt)
+                                } else {
+                                    Ok(out_txt)
                                 }
                             }
-                            Err(e) => Err(format!("External MCP `{}` connect failed: {e}", srv.name)),
+                            Err(e) => Err(format!("External MCP `{}` call failed: {e}", srv.name)),
                         }
                     };
 
@@ -1780,6 +1778,9 @@ impl DesktopState {
         let store = GraphStore::open(&self.orchestration_db_path())?;
         let _ = store.seed_default_builtin_mcps();
         store.set_mcp_server_v2_enabled(id, enabled)?;
+        if !enabled {
+            self.evict_persistent_mcp_hub_best_effort(id);
+        }
         if id.eq_ignore_ascii_case("cve") {
             let _ = self.cve_set_settings(super::dto::UpdateCveSettingsRequest {
                 enabled,
@@ -1801,6 +1802,7 @@ impl DesktopState {
     }
 
     pub fn mcp_library_delete(&self, id: &str) -> anyhow::Result<McpBusStateDto> {
+        self.evict_persistent_mcp_hub_best_effort(id);
         let store = GraphStore::open(&self.orchestration_db_path())?;
         let _ = store.delete_mcp_server_v2(id)?;
         let _ = self.delete_mcp_server(id);
@@ -1902,7 +1904,182 @@ impl DesktopState {
             };
             let _ = self.upsert_mcp_server(cfg_entry);
         }
+        self.evict_persistent_mcp_hub_best_effort(&rec.id);
         self.mcp_bus_get_state()
+    }
+
+    pub async fn get_or_connect_persistent_mcp_hub(
+        &self,
+        scfg: &McpServerConfig,
+        mode: handler_core::RunMode,
+        timeout_secs: u64,
+        working_dir: Option<&Path>,
+    ) -> McpResult<Arc<McpHub>> {
+        let key = scfg.name.trim().to_ascii_lowercase();
+        let fp = mcp_server_config_fingerprint(scfg);
+
+        let stale_hub = {
+            let mut map = self.persistent_mcp_hubs.lock().await;
+            if let Some(existing) = map.get(&key) {
+                if existing.fingerprint == fp {
+                    return Ok(Arc::clone(&existing.hub));
+                }
+            }
+            map.remove(&key).map(|old| old.hub)
+        };
+        if let Some(old) = stale_hub {
+            let _ = old.shutdown_all().await;
+        }
+
+        let hub = McpHub::connect_from_configs(
+            std::slice::from_ref(scfg),
+            mode,
+            timeout_secs,
+            working_dir,
+        )
+        .await?;
+
+        let active = hub
+            .statuses()
+            .iter()
+            .any(|s| s.state == McpServerState::Active);
+        if !active {
+            let reason = hub
+                .statuses()
+                .first()
+                .map(|s| s.reason.clone())
+                .unwrap_or_else(|| format!("MCP server `{}` failed to become active", scfg.name));
+            let _ = hub.shutdown_all().await;
+            return Err(McpError::Transport(reason));
+        }
+
+        let hub_arc = Arc::new(hub);
+        let replaced_or_winner = {
+            let mut map = self.persistent_mcp_hubs.lock().await;
+            if let Some(existing) = map.get(&key) {
+                if existing.fingerprint == fp {
+                    Some((Arc::clone(&existing.hub), true))
+                } else {
+                    map.insert(
+                        key.clone(),
+                        PersistentMcpEntry {
+                            fingerprint: fp,
+                            hub: Arc::clone(&hub_arc),
+                        },
+                    );
+                    None
+                }
+            } else {
+                map.insert(
+                    key.clone(),
+                    PersistentMcpEntry {
+                        fingerprint: fp,
+                        hub: Arc::clone(&hub_arc),
+                    },
+                );
+                None
+            }
+        };
+
+        if let Some((winner, duplicate)) = replaced_or_winner {
+            if duplicate {
+                let _ = hub_arc.shutdown_all().await;
+                return Ok(winner);
+            }
+        }
+        Ok(hub_arc)
+    }
+
+    pub async fn evict_persistent_mcp_hub(&self, server_id: &str) {
+        let key = server_id.trim().to_ascii_lowercase();
+        let removed = {
+            let mut map = self.persistent_mcp_hubs.lock().await;
+            map.remove(&key)
+        };
+        if let Some(entry) = removed {
+            let _ = entry.hub.shutdown_all().await;
+        }
+    }
+
+    pub fn evict_persistent_mcp_hub_best_effort(&self, server_id: &str) {
+        let key = server_id.trim().to_ascii_lowercase();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let pool = Arc::clone(&self.persistent_mcp_hubs);
+            handle.spawn(async move {
+                let removed = {
+                    let mut map = pool.lock().await;
+                    map.remove(&key)
+                };
+                if let Some(entry) = removed {
+                    let _ = entry.hub.shutdown_all().await;
+                }
+            });
+        }
+    }
+
+    pub async fn call_persistent_mcp_tool(
+        &self,
+        scfg: &McpServerConfig,
+        mode: handler_core::RunMode,
+        timeout_secs: u64,
+        working_dir: Option<&Path>,
+        action: &str,
+        tool_name: &str,
+        tool_args: Value,
+        run_id: &str,
+        action_id: &str,
+        artifacts_dir: &Path,
+        max_inline_bytes: usize,
+    ) -> McpResult<(bool, String)> {
+        let hub = self
+            .get_or_connect_persistent_mcp_hub(scfg, mode, timeout_secs, working_dir)
+            .await?;
+
+        if action == "list_tools" {
+            let list: Vec<_> = hub
+                .list_tools()
+                .into_iter()
+                .map(|t| json!({"name": t.tool_name, "description": t.description}))
+                .collect();
+            return Ok((
+                false,
+                serde_json::to_string_pretty(&list).unwrap_or_default(),
+            ));
+        }
+
+        let qualified = format!("{}:{tool_name}", scfg.name);
+        match hub
+            .call_tool(
+                &qualified,
+                tool_args.clone(),
+                run_id,
+                action_id,
+                artifacts_dir,
+                max_inline_bytes,
+            )
+            .await
+        {
+            Ok(out) => Ok((out.is_error, out.inline_text)),
+            Err(McpError::Transport(_)) => {
+                // Child stdio process exited or piped EOF: evict stale hub, reconnect once, and retry.
+                self.evict_persistent_mcp_hub(&scfg.name).await;
+                let fresh_hub = self
+                    .get_or_connect_persistent_mcp_hub(scfg, mode, timeout_secs, working_dir)
+                    .await?;
+                let out = fresh_hub
+                    .call_tool(
+                        &qualified,
+                        tool_args,
+                        run_id,
+                        action_id,
+                        artifacts_dir,
+                        max_inline_bytes,
+                    )
+                    .await?;
+                Ok((out.is_error, out.inline_text))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Switches a Docker-optional MCP between Native/Builtin mode and Docker Container mode,
@@ -2306,6 +2483,19 @@ impl DesktopState {
             }
         }
     }
+}
+
+fn mcp_server_config_fingerprint(scfg: &McpServerConfig) -> String {
+    serde_json::to_string(&(
+        &scfg.transport,
+        &scfg.command,
+        &scfg.args,
+        &scfg.url,
+        &scfg.env,
+        &scfg.headers,
+        scfg.offline_safe,
+    ))
+    .unwrap_or_else(|_| format!("{}:{:?}", scfg.transport, scfg.command))
 }
 
 #[cfg(test)]
